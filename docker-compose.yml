@@ -22,6 +22,11 @@ services:
       # below with `- ./data:/app/data` and run, once:
       #     mkdir -p data && sudo chown -R 10001:10001 data
       - botdata:/app/data
+      # Optional: YouTube cookies, for when a datacenter IP gets the anti-bot
+      # challenge. Export cookies.txt from a logged-in browser, drop it next to
+      # this file, and set YTDLP_COOKIES=/app/cookies.txt in .env.
+      # Read-only so yt-dlp cannot rewrite (and expire) your copy.
+      - ./cookies.txt:/app/cookies.txt:ro
     # Long polling makes outbound-only connections: no ports to publish, no
     # reverse proxy and no TLS certificate needed on the server.
     logging:

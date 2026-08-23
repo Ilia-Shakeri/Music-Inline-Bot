@@ -1,0 +1,3 @@
+# Placeholder so the docker-compose mount always resolves.
+# Replace with a real Netscape-format cookies.txt if YouTube refuses your IP.
+# See README: "yt-dlp is blocked on my server".

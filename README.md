@@ -230,6 +230,52 @@ sent and what came back.
 
 ---
 
+## "yt-dlp is blocked on my server"
+
+If the log shows `Sign in to confirm you're not a bot`, YouTube has flagged your
+server's IP. This is expected on a VPS, not a bug in the bot:
+
+> **Datacenter IP ranges get the strictest treatment, and no yt-dlp flag fixes
+> it.** It needs cookies from a logged-in session, a residential proxy, or both.
+
+The start-up self-test probes YouTube directly and tells you before any user
+notices. After five consecutive refusals the bot disables yt-dlp by itself,
+rather than filling the log and making the IP look worse.
+
+Three ways out, best first:
+
+### 1. Use the relay (recommended on a VPS)
+
+The relay asks another Telegram bot for the track, so YouTube is never involved
+and there is nothing to block. It is also how bots like `@DeezLoad2bot` "have
+all the music" — they pull from Deezer, not YouTube.
+
+Set up [the relay](#full-track-relay-optional), and remember
+`DEEZER_BOT_INLINE_PREFIX` if that bot needs a command word.
+
+### 2. Give yt-dlp cookies
+
+Export `cookies.txt` (Netscape format) from a browser logged into YouTube, put it
+next to `docker-compose.yml` — it is already mounted at `/app/cookies.txt` — and:
+
+```
+YTDLP_COOKIES=/app/cookies.txt
+```
+
+Use a throwaway Google account: these cookies are credentials, and YouTube may
+flag an account used this way. They also expire, so this needs re-doing
+periodically.
+
+### 3. Route yt-dlp through a residential proxy
+
+```
+YTDLP_PROXY=socks5://user:pass@host:port
+```
+
+It must be *residential*. Another datacenter IP gets refused in the same way.
+
+---
+
 ## Persian support
 
 Persian is not just a translated UI here, because a translated UI alone would
@@ -352,7 +398,8 @@ rejected · failed`.
 | Inline empty but self-test is all ✅ | Nothing cached *for that query* yet. Wait ~30s and search again, or `/fill <artist>` to queue it now |
 | Relay always returns nothing | The bot probably needs a command word — set `DEEZER_BOT_INLINE_PREFIX` (e.g. `.trk `) |
 | Tracks fetched but never cached | They're failing verification. The log gives the reason per track (`duration_mismatch`, `wrong_track`); loosen `VERIFY_DURATION_TOLERANCE` or set `VERIFY_WITH_SHAZAM=false` if it is too strict |
-| yt-dlp downloads fail on the server | YouTube blocks datacenter IPs. Set `YTDLP_PROXY`, and rebuild periodically so yt-dlp is current |
+| `Sign in to confirm you're not a bot` | YouTube flagged your server's IP. See ["yt-dlp is blocked on my server"](#yt-dlp-is-blocked-on-my-server) — the relay is the reliable fix on a VPS |
+| yt-dlp disabled itself | Five consecutive refusals. Fix cookies/proxy and restart, or switch to the relay |
 | Bot doesn't send a file in PM | Working as intended — inline is the only delivery path |
 | Admin button not showing | Your ID is not in `ADMIN_IDS`, or you edited `.env` without restarting |
 | Persian artist finds nothing | Not in the alias table yet — add it (see above) |
@@ -505,6 +552,19 @@ docker compose up -d --build
 > **ربات دوم (yt-dlp):** اگر ربات ریلی آهنگ را نداشته باشد، ربات خودش از یوتیوب
 > دانلود می‌کند. اطلاعات آهنگ و کاور از دیزر نوشته می‌شود نه از یوتیوب — چون
 > تصویر بندانگشتی در این‌لاین از کاور داخل خود فایل می‌آید.
+
+> ⚠️ **اگر در لاگ دیدید `Sign in to confirm you're not a bot`:** یوتیوب آی‌پی
+> سرور شما را بلاک کرده. این روی سرورهای مجازی طبیعی است و هیچ تنظیمی در yt-dlp
+> آن را حل نمی‌کند. سه راه دارید، به ترتیب اولویت:
+>
+> ۱. **از ریلی استفاده کنید** — بهترین راه روی سرور. اصلاً سراغ یوتیوب نمی‌رود.
+>    ربات‌هایی مثل `@DeezLoad2bot` هم دقیقاً به همین دلیل «همهٔ آهنگ‌ها را دارند»:
+>    از دیزر می‌گیرند نه یوتیوب.
+> ۲. **کوکی بدهید** — فایل `cookies.txt` را از مرورگری که به یوتیوب لاگین است
+>    بگیرید، کنار `docker-compose.yml` بگذارید و `YTDLP_COOKIES=/app/cookies.txt`
+>    را تنظیم کنید. از یک اکانت گوگل یک‌بارمصرف استفاده کنید.
+> ۳. **پروکسی خانگی** — `YTDLP_PROXY=socks5://...` . حتماً باید residential باشد؛
+>    یک آی‌پی دیتاسنتر دیگر هم بلاک می‌شود.
 
 > **بررسی صحت:** هر فایل قبل از ذخیره شدن بررسی می‌شود: اول مدت‌زمان با عدد دیزر
 > مقایسه می‌شود، بعد خود فایل شزم می‌شود تا مطمئن شویم همان آهنگ است. چون کش

@@ -86,21 +86,42 @@ async def run_self_test(
     elif config.relay.enabled:
         providers.append("relay (configured but not connected)")
 
-    ytdlp_ok = config.ytdlp.enabled and await ytdlp.available()
-    if ytdlp_ok:
-        providers.append("yt-dlp")
+    ytdlp_ok = False
+    if config.ytdlp.enabled:
+        # Actually ask YouTube, rather than only checking the binary exists.
+        # A datacenter IP is usually refused, and finding that out here beats
+        # discovering it from a wall of failures once users start searching.
+        ytdlp_ok, ytdlp_detail = await ytdlp.probe()
+        report.checks.append(
+            Check(
+                name="yt-dlp / YouTube",
+                ok=ytdlp_ok,
+                detail=ytdlp_detail,
+                fix=(
+                    "YouTube gives datacenter IPs the strictest treatment and no\n"
+                    "yt-dlp flag changes that. Either:\n"
+                    "  - export cookies.txt from a logged-in browser session and\n"
+                    "    set YTDLP_COOKIES=/app/data/cookies.txt, or\n"
+                    "  - set YTDLP_PROXY to a residential proxy, or\n"
+                    "  - use the relay provider instead, which is unaffected."
+                ),
+            )
+        )
+        if ytdlp_ok:
+            providers.append("yt-dlp")
 
     has_provider = relay.available or ytdlp_ok
     report.checks.append(
         Check(
             name="Download provider",
             ok=has_provider,
-            detail=", ".join(providers) if providers else "none available",
+            detail=", ".join(providers) if providers else "none working",
             fatal=True,
             fix=(
-                "Set YTDLP_ENABLED=true (needs no phone number), or configure the\n"
-                "relay: RELAY_ENABLED=true plus TG_API_ID / TG_API_HASH /\n"
-                "TG_SESSION_STRING / DEEZER_BOT_USERNAME."
+                "Nothing can fetch a track. Fix the yt-dlp item above, or set up\n"
+                "the relay: RELAY_ENABLED=true plus TG_API_ID / TG_API_HASH /\n"
+                "TG_SESSION_STRING / DEEZER_BOT_USERNAME (see README).\n"
+                "On a VPS the relay is usually the reliable one."
             ),
         )
     )

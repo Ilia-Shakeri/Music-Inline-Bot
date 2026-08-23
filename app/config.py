@@ -126,6 +126,14 @@ class YtdlpConfig:
     #: pure network wait, so running a few at once is what makes a search become
     #: playable in under a minute instead of several.
     concurrency: int
+    #: Path to a Netscape-format cookies.txt from a logged-in YouTube session.
+    #: On a datacenter IP this is usually the difference between working and
+    #: being refused on every single video.
+    cookies: str
+    #: Which YouTube player client(s) yt-dlp should use. Which ones work changes
+    #: every few months; empty means yt-dlp's own defaults, which is right
+    #: unless you are chasing a specific breakage.
+    player_client: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +249,8 @@ def load_config() -> Config:
             proxy=_str("YTDLP_PROXY"),
             max_duration=max(60, _int("YTDLP_MAX_DURATION", 900)),
             concurrency=max(1, min(_int("YTDLP_CONCURRENCY", 3), 8)),
+            cookies=_str("YTDLP_COOKIES"),
+            player_client=_str("YTDLP_PLAYER_CLIENT"),
         ),
         verify=VerifyConfig(
             duration_tolerance=max(0, _int("VERIFY_DURATION_TOLERANCE", 8)),

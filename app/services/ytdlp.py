@@ -42,6 +42,15 @@ YTDLP = shutil.which("yt-dlp") or "yt-dlp"
 _SEARCH_TIMEOUT = 45
 _DOWNLOAD_TIMEOUT = 300
 
+#: Fragments of YouTube's anti-bot refusal. Datacenter IP ranges get the
+#: strictest treatment and no yt-dlp flag fixes it: it needs cookies from a
+#: logged-in session, a residential proxy, or both.
+_BOT_CHECK_MARKERS = ("not a bot", "sign in to confirm")
+
+#: After this many consecutive refusals, stop trying. Continuing only fills the
+#: log, wastes the queue, and makes the IP look worse to YouTube.
+_BLOCK_AFTER = 5
+
 #: Words in a YouTube title that mean "this is not the studio track we asked
 #: for". Checked before downloading, which is far cheaper than checking after.
 _BAD_WORDS = (
@@ -71,10 +80,28 @@ class YtdlpDownloader:
         # under a minute and in several. Bounded, not unlimited: YouTube
         # throttles a host that opens too many streams at once.
         self._slots = asyncio.Semaphore(max(1, config.concurrency))
+        self._bot_checks = 0
+        self._blocked = False
 
     @property
     def enabled(self) -> bool:
-        return self._config.enabled
+        return self._config.enabled and not self._blocked
+
+    @property
+    def blocked(self) -> bool:
+        """True once YouTube has repeatedly refused this IP."""
+        return self._blocked
+
+    def _auth_args(self) -> list[str]:
+        args: list[str] = []
+        if self._config.cookies:
+            args += ["--cookies", self._config.cookies]
+        if self._config.player_client:
+            args += [
+                "--extractor-args",
+                f"youtube:player_client={self._config.player_client}",
+            ]
+        return args
 
     async def available(self) -> bool:
         try:
@@ -88,16 +115,95 @@ class YtdlpDownloader:
         except (FileNotFoundError, OSError):
             return False
 
+    async def probe(self) -> tuple[bool, str]:
+        """Check whether YouTube will actually serve this host.
+
+        `--simulate` runs the full extraction, including the player request that
+        triggers the anti-bot challenge, without downloading any audio. That
+        makes it a cheap way to learn at start-up what would otherwise only show
+        up as a wall of failures once users start searching.
+        """
+        if not await self.available():
+            return False, "yt-dlp binary not found"
+
+        try:
+            await self._run(
+                [
+                    YTDLP,
+                    "ytsearch1:lofi hip hop",
+                    "--simulate",
+                    "--no-warnings",
+                    "--no-playlist",
+                    *self._proxy_args(),
+                    *self._auth_args(),
+                ],
+                timeout=_SEARCH_TIMEOUT,
+            )
+        except YtdlpError as exc:
+            lowered = str(exc).lower()
+            if any(marker in lowered for marker in _BOT_CHECK_MARKERS):
+                return False, "YouTube is refusing this IP (anti-bot check)"
+            return False, f"probe failed: {str(exc)[:120]}"
+
+        detail = "reachable"
+        if self._config.cookies:
+            detail += " (using cookies)"
+        if self._config.proxy:
+            detail += " (via proxy)"
+        return True, detail
+
     async def fetch(self, track: Track) -> YtdlpResult | None:
         """Find and download `track` from YouTube. Returns None on any failure."""
-        if not self._config.enabled:
+        if not self.enabled:
             return None
         async with self._slots:
             try:
-                return await self._fetch(track)
+                result = await self._fetch(track)
+                if result is not None:
+                    self._bot_checks = 0  # a success clears the streak
+                return result
+            except YtdlpError as exc:
+                self._note_failure(track, exc)
+                return None
             except Exception:
                 logger.exception("yt-dlp fetch failed for %s", track.label)
                 return None
+
+    def _note_failure(self, track: Track, exc: YtdlpError) -> None:
+        """Log expected failures as a single line.
+
+        A traceback per track buried the one message that mattered under
+        hundreds of identical stack dumps.
+        """
+        message = str(exc)
+        lowered = message.lower()
+
+        if any(marker in lowered for marker in _BOT_CHECK_MARKERS):
+            self._bot_checks += 1
+            if self._bot_checks == 1:
+                logger.error(
+                    "YouTube is refusing this server's IP with its anti-bot "
+                    "check. Datacenter IPs get the strictest treatment and no "
+                    "yt-dlp flag fixes it. Set YTDLP_COOKIES to a cookies.txt "
+                    "exported from a logged-in session, or YTDLP_PROXY to a "
+                    "residential proxy. The relay provider is not affected by "
+                    "this at all."
+                )
+            else:
+                logger.warning("yt-dlp: refused by YouTube for %s", track.label)
+
+            if self._bot_checks >= _BLOCK_AFTER and not self._blocked:
+                self._blocked = True
+                logger.error(
+                    "Disabling yt-dlp after %d consecutive refusals. Fix the "
+                    "cookies or proxy and restart to re-enable it.",
+                    self._bot_checks,
+                )
+            return
+
+        # Everything else is per-track and unremarkable: a video pulled down,
+        # region-locked, or age-gated.
+        logger.info("yt-dlp: could not download %s (%s)", track.label, message[:200])
 
     async def _fetch(self, track: Track) -> YtdlpResult | None:
         candidate = await self._pick(track)
@@ -135,6 +241,7 @@ class YtdlpDownloader:
                 "--no-warnings",
                 "--skip-download",
                 *self._proxy_args(),
+                *self._auth_args(),
             ],
             timeout=_SEARCH_TIMEOUT,
         )
@@ -190,6 +297,7 @@ class YtdlpDownloader:
                 "--ffmpeg-location", FFMPEG,
                 "-o", str(target.with_suffix("")) + ".%(ext)s",
                 *self._proxy_args(),
+                *self._auth_args(),
             ],
             timeout=_DOWNLOAD_TIMEOUT,
         )
