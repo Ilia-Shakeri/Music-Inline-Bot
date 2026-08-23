@@ -1,0 +1,19 @@
+services:
+  bot:
+    build: .
+    image: music-inline-bot:latest
+    container_name: music-inline-bot
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      # SQLite database + anything else persistent. Back this directory up.
+      - ./data:/app/data
+    # Long polling makes outbound-only connections: no ports to publish, no
+    # reverse proxy and no TLS certificate needed on the server.
+    logging:
+      driver: json-file
+      options:
+        # Without a cap, a chatty bot will eventually fill the disk.
+        max-size: "10m"
+        max-file: "3"
+    stop_grace_period: 20s

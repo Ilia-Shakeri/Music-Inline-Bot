@@ -1,0 +1,16 @@
+# ---------------------------------------------------------------------------
+# Pinned deliberately: every one of these resolves to a prebuilt wheel on
+# linux/amd64 + CPython 3.12, so `pip install` needs no compiler at image build
+# time.  Do not bump casually -- see README "Dependency notes".
+# ---------------------------------------------------------------------------
+aiogram==3.30.0
+aiosqlite==0.22.1
+shazamio==0.8.1
+Telethon==1.44.0
+python-dotenv>=1.0.1,<2.0
+# Proxy support, only used when TG_PROXY is set. Both are pure Python and tiny.
+#   python-socks  -> Telethon / MTProto
+#   aiohttp-socks -> aiogram's Bot API session (aiohttp handles http:// natively,
+#                    but socks5:// needs this connector)
+python-socks[asyncio]>=2.4.3,<3.0
+aiohttp-socks>=0.10.1,<0.13

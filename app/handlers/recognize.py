@@ -1,0 +1,110 @@
+"""'What song is this?' -- Shazam recognition from a voice note, audio or video."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from pathlib import Path
+
+from aiogram import Bot, F, Router
+from aiogram.enums import ChatType
+from aiogram.types import Message
+
+from app.db import repo
+from app.db.engine import Database
+from app.i18n import t
+from app.keyboards.common import track_actions
+from app.services.catalog import find_best_match
+from app.services.deezer import DeezerClient
+from app.services.shazam import ShazamService
+from app.views import track_card
+
+logger = logging.getLogger(__name__)
+
+router = Router(name="recognize")
+
+#: getFile caps bot downloads at 20 MB regardless of what the user can send.
+#: Checked up front so we fail with a useful message instead of a raw API error.
+MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    F.voice | F.audio | F.video | F.video_note | F.document,
+)
+async def handle_recognize(
+    message: Message,
+    bot: Bot,
+    db: Database,
+    deezer: DeezerClient,
+    shazam: ShazamService,
+    work_dir: Path,
+    lang: str,
+) -> None:
+    media = message.voice or message.audio or message.video or message.video_note or message.document
+    if media is None:
+        await message.answer(t("recognize.unsupported", lang))
+        return
+
+    # A document might be anything; only bother if it looks like media.
+    if message.document is not None and not _looks_like_media(message.document.mime_type):
+        await message.answer(t("recognize.unsupported", lang))
+        return
+
+    size = getattr(media, "file_size", None) or 0
+    if size > MAX_DOWNLOAD_BYTES:
+        await message.answer(
+            t("recognize.too_large", lang, mb=MAX_DOWNLOAD_BYTES // 1024 // 1024)
+        )
+        return
+
+    await repo.log_event(
+        db, message.from_user.id if message.from_user else None, "recognize"
+    )
+
+    status = await message.answer(t("recognize.identifying", lang))
+    source = work_dir / f"rec_{uuid.uuid4().hex}"
+
+    try:
+        await bot.download(media, destination=source)
+    except Exception:
+        logger.exception("failed to download media for recognition")
+        await status.edit_text(t("recognize.failed", lang))
+        source.unlink(missing_ok=True)
+        return
+
+    try:
+        result = await shazam.recognize(source)
+    except Exception:
+        logger.exception("recognition raised")
+        await status.edit_text(t("recognize.failed", lang))
+        return
+    finally:
+        source.unlink(missing_ok=True)
+
+    if result is None:
+        await status.edit_text(t("recognize.not_found", lang))
+        return
+
+    logger.info("recognised %r by %r via %s", result.title, result.artist, result.source)
+
+    # Map the Shazam hit onto our own catalogue so the user gets the same
+    # preview / full-track buttons as any other result.
+    track = await find_best_match(deezer, result.title, result.artist)
+    if track is None:
+        await status.edit_text(
+            f"{t('recognize.found', lang)}\n\n🎵 <b>{result.title}</b>\n👤 {result.artist}",
+            parse_mode="HTML",
+        )
+        return
+
+    await status.edit_text(
+        f"{t('recognize.found', lang)}\n\n{track_card(track, lang)}",
+        parse_mode="HTML",
+        reply_markup=track_actions(track.id, lang),
+    )
+
+
+def _looks_like_media(mime: str | None) -> bool:
+    mime = (mime or "").lower()
+    return mime.startswith("audio") or mime.startswith("video")

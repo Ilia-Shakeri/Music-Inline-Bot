@@ -1,0 +1,14 @@
+# Normalise to LF in the repository and on checkout.
+#
+# This project is developed on Windows but runs in a Linux container. Without
+# this, Git checks files out with CRLF, and CRLF leaks into the image -- which
+# silently breaks any shell script (a `\r` becomes part of the shebang) and
+# makes diffs noisy for anyone on another OS.
+* text=auto eol=lf
+
+# Explicitly binary, so Git never tries to "fix" line endings in them.
+*.png  binary
+*.jpg  binary
+*.mp3  binary
+*.ogg  binary
+*.sqlite3 binary

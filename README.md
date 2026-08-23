@@ -1,0 +1,407 @@
+# 🎵 Music Inline Bot
+
+A Telegram music bot with **inline search**, **Shazam song recognition**, and a
+**bilingual English / Persian** interface, deployable with one `docker compose up`.
+
+*[فارسی را در پایین بخوانید ↓](#-راهنمای-فارسی)*
+
+---
+
+## What it does
+
+| Feature | How it works |
+|---|---|
+| 🔎 **Inline search** | Type `@yourbot song name` in **any** chat and send a track without leaving the conversation |
+| 🎧 **Song recognition** | Send a voice message, audio file or video — it identifies the track via Shazam |
+| 🌐 **English / Persian** | Full UI in both, switchable any time. Persian artist names are handled specially (see below) |
+| ⬇️ **Full tracks** | Optional relay through a Deezer bot; results are cached forever as Telegram `file_id`s |
+| 🛠 **Admin panel** | Stats, broadcast, user management and force-join channels — visible only to IDs in `.env` |
+
+### The caching idea
+
+Deezer's public API gives 30-second previews for free. Full tracks come from the
+optional relay. Both feed **one cache**:
+
+```
+inline query ──► Deezer search ──► cached?  ──yes──► full track, instant, zero bandwidth
+                                   └────────no───► 30-second preview
+```
+
+The first time anyone pulls a track in full it is cached, and from then on it is
+instant for **everyone**, inline included. The bot gets faster the more it is used.
+
+---
+
+## Quick start
+
+```bash
+cp .env.example .env
+```
+
+Fill in `BOT_TOKEN` and `ADMIN_IDS`, then:
+
+```bash
+docker compose up -d --build
+```
+
+```bash
+docker compose logs -f
+```
+
+That is enough for search, inline mode and recognition. Full-track downloads are
+opt-in — see [Full-track relay](#full-track-relay-optional).
+
+---
+
+## Setup checklist
+
+### 1. Create the bot — 2 minutes
+
+1. Message [@BotFather](https://t.me/BotFather) → `/newbot` → copy the token into `BOT_TOKEN`.
+2. **`/setinline`** → pick your bot → send a placeholder like `Search music…`
+
+> ⚠️ **Inline search does not work until you run `/setinline`.** This is the single
+> most common reason "the bot works in chat but nothing happens when I type @mybot".
+
+3. Optional: `/setcommands` and paste:
+   ```
+   start - Start the bot
+   help - How to use
+   language - Change language
+   ```
+
+### 2. Your admin ID
+
+Message [@userinfobot](https://t.me/userinfobot), copy the number into `ADMIN_IDS`.
+Multiple admins: `ADMIN_IDS=111111,222222`.
+
+The **🛠 Admin panel** button then appears on `/start` for those users only, and
+`/admin` opens it. Every admin action is re-checked server-side, so hiding the
+button is not the security boundary — the ID list is.
+
+### 3. Cache channel (recommended)
+
+Needed for full-track caching; skip it and the bot serves previews only.
+
+1. Create a **private channel**.
+2. Add your bot as an **administrator** (it needs "Post messages").
+3. Get its numeric ID (starts with `-100`) — forward any post from it to
+   [@userinfobot](https://t.me/userinfobot).
+4. Put it in `CACHE_CHANNEL_ID`.
+
+> The bot must be an **admin** in that channel or it will never receive the
+> `channel_post` updates the cache is built from.
+
+---
+
+## Full-track relay (optional)
+
+> ### ⚠️ Read this before enabling
+> The relay signs in as a **Telegram user account** (MTProto) to talk to a
+> third-party Deezer bot. **This is against Telegram's Terms of Service and the
+> account can be limited or banned.** Use a **secondary phone number**, never your
+> main account.
+>
+> It is also fragile by nature: it depends on a bot nobody here controls
+> continuing to exist and answer in the same format.
+>
+> **You do not need this.** With `RELAY_ENABLED=false` the bot is fully
+> functional on 30-second previews, and every failure in the relay falls back to
+> a preview rather than an error.
+
+1. Get `TG_API_ID` and `TG_API_HASH` from [my.telegram.org](https://my.telegram.org)
+   → *API development tools*.
+2. Generate a session string (interactive, once):
+
+```bash
+docker compose run --rm bot python scripts/gen_session.py
+```
+
+3. Paste the result into `TG_SESSION_STRING`, set `RELAY_ENABLED=true`, and set
+   `DEEZER_BOT_USERNAME`.
+4. `docker compose up -d`
+
+### Choosing a relay bot
+
+`DEEZER_BOT_USERNAME` deliberately ships **empty**. Shipping a default would mean
+hard-coding a third-party bot that may be dead, may have changed hands, or may be
+malicious — and it would send your requests there silently. Pick one yourself:
+
+- Search Telegram for a Deezer/music downloader bot and confirm it works **manually first**.
+- Prefer one with **inline mode** (`@thatbot query` shows results) and set
+  `DEEZER_BOT_MODE=inline`. That mode is far more reliable, because Telegram tells
+  us exactly which message the result produced.
+- If it only answers in a private chat, use `DEEZER_BOT_MODE=chat`. This waits for
+  the first audio reply and presses the first button if it asks a question — a
+  heuristic that will not fit every bot.
+
+Watch `docker compose logs -f` the first time; the relay logs exactly what it
+sent and what came back.
+
+---
+
+## Persian support
+
+Persian is not just a translated UI here, because a translated UI alone would
+still be broken. Against the live Deezer API:
+
+```
+"محسن یگانه"      →  0 results
+"Mohsen Yeganeh"  →  5 results
+```
+
+Deezer indexes its catalogue almost entirely with **Latin** metadata. A Persian
+speaker typing an artist's name the only way they know how would get an empty panel.
+
+Naive transliteration cannot fix it — Persian is an abjad, so short vowels are not
+written: `یگانه` → `yganh`, and Deezer is not fuzzy enough to bridge that
+(`mhsn yganh` → 0 results, verified). So the bot ships a **curated alias table** of
+~125 popular Persian artists in [`app/services/translit.py`](app/services/translit.py),
+plus text normalisation that folds the Arabic/Persian character variants people
+actually type (`ي`→`ی`, `ك`→`ک`, ZWNJ, Persian digits).
+
+Alias results are ranked **first**, not merely appended, because Deezer answers
+`شجریان` with unrelated *Arabic* tracks rather than with nothing — so a
+count-based fallback would never trigger.
+
+**Adding an artist** is one line in `SEARCH_ALIASES`:
+
+```python
+"نام هنرمند": "Latin Name",
+```
+
+The test suite checks that no two entries disagree, and that every Persian UI
+string has an English counterpart.
+
+---
+
+## Configuration
+
+Everything lives in `.env` — see [`.env.example`](.env.example) for the annotated list.
+
+| Variable | Required | Notes |
+|---|---|---|
+| `BOT_TOKEN` | ✅ | From @BotFather |
+| `ADMIN_IDS` | — | Comma-separated. Empty means nobody can open the panel |
+| `CACHE_CHANNEL_ID` | — | `-100…`; bot must be admin. Without it, previews only |
+| `DEFAULT_LANG` | — | `en` or `fa`; used when the user's Telegram language is neither |
+| `RELAY_ENABLED` | — | `false` by default. See the warning above |
+| `RAPIDAPI_KEY` | — | Optional Shazam fallback if the free path fails |
+| `TG_PROXY` | — | Proxy for **all** Telegram traffic, if it is blocked from your server |
+| `SEARCH_LIMIT` | — | Results per page, clamped to Telegram's max of 50 |
+
+Deezer and Shazam separately honour the standard `HTTPS_PROXY` / `HTTP_PROXY`
+environment variables.
+
+---
+
+## Operations
+
+```bash
+docker compose logs -f
+```
+
+```bash
+docker compose restart
+```
+
+```bash
+docker compose up -d --build
+```
+
+**Backups.** Everything that matters is one SQLite file:
+
+```bash
+cp data/bot.sqlite3 backup-$(date +%F).sqlite3
+```
+
+Do **not** delete the cache channel — the stored `file_id`s point at it.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause |
+|---|---|
+| Inline search does nothing | `/setinline` was never run in @BotFather |
+| `Telegram rejected BOT_TOKEN as unauthorized` | Wrong or revoked token |
+| `Could not reach api.telegram.org` | Server can't reach Telegram — set `TG_PROXY` |
+| Full tracks never arrive | Bot is not **admin** in the cache channel, so no `channel_post` arrives. Logs show `no waiter; ignored` or a relay timeout |
+| Recognition always fails | ffmpeg missing — the Docker image includes it; a bare-metal run needs it installed |
+| Admin button not showing | Your ID is not in `ADMIN_IDS`, or you edited `.env` without restarting |
+| Persian artist finds nothing | Not in the alias table yet — add it (see above) |
+
+---
+
+## Architecture
+
+```
+app/
+├── __main__.py          entry point, long polling, DI wiring
+├── config.py            typed .env parsing
+├── db/                  SQLite (WAL) — engine, schema, repository
+├── i18n/                en.py / fa.py string tables + t()
+├── middlewares/         identity+locale, throttle, force-join
+├── services/
+│   ├── deezer.py        Deezer API client (rate-limited)
+│   ├── catalog.py       search policy + Persian fallback + TTL cache
+│   ├── translit.py      Persian normalisation and alias table
+│   ├── shazam.py        shazamio, with RapidAPI fallback
+│   ├── audio.py         ffmpeg transcoding
+│   ├── relay.py         Telethon userbot (optional)
+│   └── ingest.py        userbot → Bot API hand-off
+├── handlers/            start, inline, search, recognize, download, admin/
+└── keyboards/, views.py, filters.py
+```
+
+**Design notes worth knowing:**
+
+- **Long polling, not webhooks** — no domain, TLS certificate, open port or
+  reverse proxy on the server.
+- **The relay hand-off is race-free.** A `channel_post` can reach the bot *before*
+  the Telethon call that produced it returns, so the waiter is opened **before**
+  the relay is triggered, and relay jobs are serialised so an early post is still
+  attributable. See [`ingest.py`](app/services/ingest.py).
+- **Everything degrades.** No relay → previews. Relay times out → preview.
+  Stale `file_id` → re-fetch. Deezer down → empty results, not a crash.
+  Force-join check failing → fails **open**, because locking every user out over a
+  misconfigured channel is worse than letting a non-member through.
+- **`InlineQueryResultAudio` has no thumbnail field**, so cover art goes in the
+  track card rather than the inline row. Previews report `audio_duration=30`, not
+  the full track length — otherwise Telegram draws a 4-minute scrubber over a
+  30-second file.
+
+### Dependency notes
+
+Pins in `requirements.txt` are deliberate. The image installs with **no C or Rust
+compilation**: `shazamio-core` ships a `cp312` `manylinux_2_28` wheel and bookworm's
+glibc 2.36 satisfies it, so no Rust toolchain is ever fetched. `pydantic 2.13.4`
+and `aiofiles 23.2.1` are the versions that satisfy aiogram and shazamio
+simultaneously — bumping either can make the resolve fail.
+
+One dependency, `pyaes` (via Telethon), is published as a source distribution
+only. It is pure Python and builds in about a second; `setuptools`/`wheel` are
+pre-installed in the image so pip does not have to fetch them separately.
+
+### Tests
+
+```bash
+pip install -r requirements.txt pytest pytest-asyncio && pytest -q
+```
+
+205 tests covering i18n parity, Persian aliasing, inline result construction
+(cache branch, the 50-result cap, duration correctness), the database layer,
+config parsing, and the relay hand-off race.
+
+`tests/test_dispatch.py` is the one worth knowing about: it feeds synthetic
+Updates through the **real** Dispatcher with Telegram mocked out, which is the
+only way to catch a handler asking for a dependency nobody injects, or a router
+ordered so a catch-all swallows a command. It caught a real bug during
+development -- outer middlewares receive an `Update`, not the inner `Message`,
+so the ban notice, the force-join prompt and the inline throttle-skip were all
+silently dead code.
+
+---
+---
+
+# 📖 راهنمای فارسی
+
+رباتی برای تلگرام با **جستجوی این‌لاین**، **تشخیص آهنگ با شزم** و رابط کاربری
+کامل **فارسی و انگلیسی**.
+
+## امکانات
+
+| قابلیت | توضیح |
+|---|---|
+| 🔎 **جستجوی این‌لاین** | در **هر چتی** بنویسید `@نام‌ربات نام آهنگ` و بدون خروج از گفتگو آهنگ بفرستید |
+| 🎧 **تشخیص آهنگ** | یک ویس، فایل صوتی یا ویدیو بفرستید تا آهنگ را تشخیص دهد |
+| 🌐 **دو زبانه** | فارسی و انگلیسی، با امکان تغییر در هر لحظه |
+| ⬇️ **آهنگ کامل** | از طریق ریلی اختیاری؛ هر آهنگ یک‌بار گرفته و برای همیشه ذخیره می‌شود |
+| 🛠 **پنل مدیریت** | آمار، پیام همگانی، مدیریت کاربران و کانال‌های عضویت اجباری |
+
+## راه‌اندازی سریع
+
+```bash
+cp .env.example .env
+```
+
+مقدار `BOT_TOKEN` و `ADMIN_IDS` را پر کنید، سپس:
+
+```bash
+docker compose up -d --build
+```
+
+## مراحل ضروری
+
+1. **ساخت ربات:** در [@BotFather](https://t.me/BotFather) دستور `/newbot` را بزنید و توکن را در `BOT_TOKEN` بگذارید.
+2. **فعال‌سازی این‌لاین:** دستور **`/setinline`** را بزنید و ربات را انتخاب کنید.
+
+   > ⚠️ **تا زمانی که `/setinline` را نزنید، جستجوی این‌لاین کار نمی‌کند.** این رایج‌ترین دلیل این است که «ربات در چت کار می‌کند ولی با @ چیزی نشان نمی‌دهد».
+
+3. **آیدی مدیر:** آیدی عددی خود را از [@userinfobot](https://t.me/userinfobot) بگیرید و در `ADMIN_IDS` بگذارید. دکمهٔ «🛠 پنل مدیریت» فقط برای همین آیدی‌ها نمایش داده می‌شود.
+4. **کانال کش:** یک کانال **خصوصی** بسازید، ربات را در آن **ادمین** کنید، و آیدی عددی آن (که با `-100` شروع می‌شود) را در `CACHE_CHANNEL_ID` بگذارید.
+
+   > اگر ربات در کانال ادمین نباشد، آهنگ‌های کامل هرگز ذخیره نمی‌شوند.
+
+## دربارهٔ دریافت آهنگ کامل
+
+> ⚠️ **مهم:** برای گرفتن آهنگ کامل، ربات باید با یک **اکانت کاربری تلگرام**
+> وارد شود. این کار **خلاف قوانین تلگرام است و ممکن است باعث محدود یا مسدود شدن
+> آن اکانت شود.** حتماً از یک **شمارهٔ دوم** استفاده کنید، نه شمارهٔ اصلی خودتان.
+>
+> **این بخش اختیاری است.** با `RELAY_ENABLED=false` ربات کاملاً کار می‌کند و
+> پیش‌نمایش ۳۰ ثانیه‌ای می‌دهد.
+
+برای فعال‌سازی، `TG_API_ID` و `TG_API_HASH` را از [my.telegram.org](https://my.telegram.org) بگیرید و اجرا کنید:
+
+```bash
+docker compose run --rm bot python scripts/gen_session.py
+```
+
+سپس رشتهٔ خروجی را در `TG_SESSION_STRING` بگذارید، `RELAY_ENABLED=true` کنید و
+نام ربات دیزر را در `DEEZER_BOT_USERNAME` بنویسید.
+
+> `DEEZER_BOT_USERNAME` به‌صورت پیش‌فرض خالی است. عمداً هیچ رباتی پیش‌فرض قرار
+> داده نشده — چون آن ربات ممکن است از کار افتاده یا غیرقابل‌اعتماد باشد. خودتان
+> یکی را انتخاب و اول دستی امتحان کنید.
+
+## نکتهٔ مهم دربارهٔ جستجوی فارسی
+
+دیزر کاتالوگ خود را تقریباً همیشه با حروف **لاتین** ثبت کرده است:
+
+```
+«محسن یگانه»      ←  ۰ نتیجه
+«Mohsen Yeganeh»  ←  ۵ نتیجه
+```
+
+به همین دلیل این ربات یک **جدول معادل‌های فارسی به لاتین** برای حدود ۱۲۵ خوانندهٔ
+محبوب ایرانی دارد، به‌همراه یکسان‌سازی حروف عربی/فارسی (`ي`←`ی`، `ك`←`ک`)، حذف
+نیم‌فاصله و تبدیل اعداد فارسی.
+
+برای افزودن خواننده‌ای جدید، یک خط به `SEARCH_ALIASES` در فایل
+[`app/services/translit.py`](app/services/translit.py) اضافه کنید:
+
+```python
+"نام هنرمند": "Latin Name",
+```
+
+## رفع اشکال
+
+| مشکل | علت |
+|---|---|
+| جستجوی این‌لاین کار نمی‌کند | دستور `/setinline` در BotFather زده نشده |
+| خطای Unauthorized | توکن اشتباه است |
+| به تلگرام وصل نمی‌شود | سرور به تلگرام دسترسی ندارد — `TG_PROXY` را تنظیم کنید |
+| آهنگ کامل نمی‌آید | ربات در کانال کش ادمین نیست |
+| تشخیص آهنگ کار نمی‌کند | ffmpeg نصب نیست (در ایمیج داکر هست) |
+| دکمهٔ مدیریت نمایش داده نمی‌شود | آیدی شما در `ADMIN_IDS` نیست، یا بعد از ویرایش `.env` ربات ری‌استارت نشده |
+
+## پشتیبان‌گیری
+
+تمام اطلاعات در یک فایل SQLite است:
+
+```bash
+cp data/bot.sqlite3 backup.sqlite3
+```
+
+کانال کش را حذف نکنید — شناسه‌های فایل‌های ذخیره‌شده به آن اشاره می‌کنند.

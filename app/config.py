@@ -1,0 +1,194 @@
+"""Typed configuration loaded from the environment / .env file.
+
+Deliberately plain dataclasses + os.environ rather than pydantic-settings:
+aiogram pins ``pydantic<2.14`` and newer pydantic-settings releases can demand a
+newer pydantic, which would make the image build fail to resolve.  Config is
+simple enough that hand-parsing costs us nothing and removes that whole risk.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+class ConfigError(RuntimeError):
+    """Raised when the environment is missing something the bot cannot run without."""
+
+
+def _str(key: str, default: str = "") -> str:
+    return os.getenv(key, default).strip()
+
+
+def _int(key: str, default: int | None = None) -> int | None:
+    raw = _str(key)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{key} must be an integer, got {raw!r}") from exc
+
+
+def _float(key: str, default: float) -> float:
+    raw = _str(key)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{key} must be a number, got {raw!r}") from exc
+
+
+def _bool(key: str, default: bool = False) -> bool:
+    raw = _str(key).lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "y", "on"}
+
+
+def _id_list(key: str) -> tuple[int, ...]:
+    """Parse ``ADMIN_IDS=1,2 3;4`` leniently -- any of , ; or whitespace separates."""
+    raw = _str(key)
+    if not raw:
+        return ()
+    parts = raw.replace(";", ",").replace(" ", ",").split(",")
+    out: list[int] = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.append(int(part))
+        except ValueError as exc:
+            raise ConfigError(
+                f"{key} must be a comma-separated list of numeric Telegram IDs; "
+                f"{part!r} is not a number"
+            ) from exc
+    return tuple(dict.fromkeys(out))  # de-duplicate, keep order
+
+
+@dataclass(frozen=True, slots=True)
+class RelayConfig:
+    """Settings for the optional Deezer-bot relay (see README)."""
+
+    enabled: bool
+    api_id: int | None
+    api_hash: str
+    session_string: str
+    bot_username: str
+    mode: str
+    timeout: int
+
+    @property
+    def usable(self) -> bool:
+        """True only when every piece the relay needs is actually present.
+
+        The relay is opt-in *and* self-disabling: a half-filled .env degrades to
+        previews with a warning at startup rather than crashing at request time.
+        """
+        return bool(
+            self.enabled
+            and self.api_id
+            and self.api_hash
+            and self.session_string
+            and self.bot_username
+        )
+
+    def missing(self) -> list[str]:
+        names = {
+            "TG_API_ID": self.api_id,
+            "TG_API_HASH": self.api_hash,
+            "TG_SESSION_STRING": self.session_string,
+            "DEEZER_BOT_USERNAME": self.bot_username,
+        }
+        return [k for k, v in names.items() if not v]
+
+
+@dataclass(frozen=True, slots=True)
+class ShazamConfig:
+    rapidapi_key: str
+    rapidapi_host: str
+
+    @property
+    def fallback_enabled(self) -> bool:
+        return bool(self.rapidapi_key)
+
+
+@dataclass(frozen=True, slots=True)
+class Config:
+    bot_token: str
+    admin_ids: tuple[int, ...]
+    cache_channel_id: int | None
+    log_channel_id: int | None
+    default_lang: str
+    db_path: Path
+    search_limit: int
+    throttle_seconds: float
+    proxy: str
+    relay: RelayConfig
+    shazam: ShazamConfig
+
+    def is_admin(self, user_id: int | None) -> bool:
+        return user_id is not None and user_id in self.admin_ids
+
+    @property
+    def caching_enabled(self) -> bool:
+        return self.cache_channel_id is not None
+
+
+def load_config() -> Config:
+    token = _str("BOT_TOKEN")
+    if not token:
+        raise ConfigError(
+            "BOT_TOKEN is not set. Copy .env.example to .env and paste the token "
+            "@BotFather gave you."
+        )
+
+    admin_ids = _id_list("ADMIN_IDS")
+
+    default_lang = _str("DEFAULT_LANG", "en").lower()
+    if default_lang not in {"en", "fa"}:
+        raise ConfigError(f"DEFAULT_LANG must be 'en' or 'fa', got {default_lang!r}")
+
+    mode = _str("DEEZER_BOT_MODE", "inline").lower()
+    if mode not in {"inline", "chat"}:
+        raise ConfigError(f"DEEZER_BOT_MODE must be 'inline' or 'chat', got {mode!r}")
+
+    # answerInlineQuery accepts at most 50 results; clamp rather than let Telegram
+    # reject the whole response at runtime.
+    # `or 25` would be wrong here: 0 is falsy, so an explicit SEARCH_LIMIT=0
+    # would silently become 25 instead of being clamped.
+    search_limit = max(1, min(_int("SEARCH_LIMIT", 25), 50))
+
+    return Config(
+        bot_token=token,
+        admin_ids=admin_ids,
+        cache_channel_id=_int("CACHE_CHANNEL_ID"),
+        log_channel_id=_int("LOG_CHANNEL_ID"),
+        default_lang=default_lang,
+        db_path=Path(_str("DB_PATH", "data/bot.sqlite3")),
+        search_limit=search_limit,
+        throttle_seconds=_float("THROTTLE_SECONDS", 0.4),
+        # Applied to Telethon (MTProto). Deezer/Shazam pick their proxy up from
+        # the standard HTTPS_PROXY env var via aiohttp's trust_env.
+        proxy=_str("TG_PROXY"),
+        relay=RelayConfig(
+            enabled=_bool("RELAY_ENABLED", False),
+            api_id=_int("TG_API_ID"),
+            api_hash=_str("TG_API_HASH"),
+            session_string=_str("TG_SESSION_STRING"),
+            bot_username=_str("DEEZER_BOT_USERNAME").lstrip("@"),
+            mode=mode,
+            timeout=max(5, _int("RELAY_TIMEOUT", 90)),
+        ),
+        shazam=ShazamConfig(
+            rapidapi_key=_str("RAPIDAPI_KEY"),
+            rapidapi_host=_str("RAPIDAPI_SHAZAM_HOST", "shazam.p.rapidapi.com"),
+        ),
+    )
