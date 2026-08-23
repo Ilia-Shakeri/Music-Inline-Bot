@@ -207,14 +207,26 @@ class RelayService:
         or button-guessing is involved.
         """
         assert self._client is not None
+        # Relay bots often expect a command word before the search terms.
+        # @DeezLoad2bot, for instance, answers ".trk <query>" and returns
+        # nothing at all for a bare query -- which looks exactly like "the bot
+        # has no results" unless you know to look for it.
+        full_query = f"{self._config.inline_prefix}{query}"
         try:
-            results = await self._client.inline_query(self._config.bot_username, query)
+            results = await self._client.inline_query(
+                self._config.bot_username, full_query
+            )
         except Exception:
             logger.exception("inline_query to @%s failed", self._config.bot_username)
             return None
 
         if not results:
-            logger.info("relay bot returned no inline results for %r", query)
+            logger.info(
+                "relay bot @%s returned no inline results for %r. If it expects a "
+                "command word (e.g. '.trk '), set DEEZER_BOT_INLINE_PREFIX.",
+                self._config.bot_username,
+                full_query,
+            )
             return None
 
         index = _best_inline_index(results, query)
@@ -238,7 +250,7 @@ class RelayService:
             async with self._client.conversation(
                 self._config.bot_username, timeout=self._config.timeout, exclusive=True
             ) as conv:
-                await conv.send_message(query)
+                await conv.send_message(f"{self._config.inline_prefix}{query}")
 
                 deadline = asyncio.get_running_loop().time() + self._config.timeout
                 while asyncio.get_running_loop().time() < deadline:

@@ -30,10 +30,45 @@ inline query ──► Deezer search ──► cached?  ──yes──► full 
                                                     (not shown this time)
 ```
 
-A single background worker drains that queue, fetches each track through the
-relay, and stores the resulting `file_id`. By the time the user finishes typing —
-or searches that artist again — the tracks are there. **The bot gets better the
-more it is used.**
+A single background worker drains that queue. For each track it tries providers
+in order, and **verifies whatever comes back before caching it**:
+
+```
+track ──► 1. relay bot  ──► verify ──► cache
+          2. yt-dlp     ──► verify ──► cache
+```
+
+By the time the user finishes typing — or searches that artist again — the
+tracks are there. **The bot gets better the more it is used.**
+
+### Verification
+
+The cache is permanent, so a wrong file cached once is served to every future
+user forever. Two gates, cheapest first:
+
+1. **Duration** against Deezer's own figure (`VERIFY_DURATION_TOLERANCE`, default
+   ±8s). Free, and catches truncated downloads, hour-long "full album" uploads,
+   and a radio edit standing in for the album version.
+2. **Shazam** re-identifies the downloaded audio and compares the title. This is
+   what catches covers, karaoke, remixes and live versions — files that are
+   exactly the right length and completely the wrong recording. The sample is
+   taken from 40% into the track, because intros are the least distinctive part
+   of a song and on YouTube rips are often silence or a channel jingle.
+
+A failed check drops the result and moves to the next provider instead of
+poisoning the cache. Verification deliberately does **not** reject when Shazam
+simply has no match — regional and older catalogues are full of tracks it cannot
+place, and treating silence as failure would throw away exactly the Persian
+music this bot exists to serve.
+
+### Where the artwork comes from
+
+yt-dlp downloads the audio from YouTube, but the **title, artist, album and cover
+are written from the Deezer entry**, not from the YouTube upload. That matters:
+YouTube thumbnails are video stills — letterboxed, branded, sometimes a face cam —
+whereas Telegram renders an inline audio result's thumbnail from the file's own
+embedded artwork. Embedding Deezer's 500×500 cover is the difference between a
+panel that looks like a music app and one that looks like a YouTube rip.
 
 Serving only cached files is also what makes the panel *look* right. A cached MP3
 carries its own embedded cover art and Telegram renders it as the result's
@@ -121,9 +156,10 @@ Skip it and the bot can only serve 30-second previews.
 > It is also fragile by nature: it depends on a bot nobody here controls
 > continuing to exist and answer in the same format.
 >
-> **Without it you get previews, not full tracks.** With `RELAY_ENABLED=false`
-> the bot still runs and inline still returns results, but they are 30-second
-> Deezer previews. Full-track delivery needs the relay *and* `CACHE_CHANNEL_ID`.
+> **You can skip the relay entirely** and rely on the yt-dlp fallback instead —
+> it needs no phone number and no session string, only `CACHE_CHANNEL_ID`. The
+> relay is faster when it has the song; yt-dlp is slower but depends on nobody
+> else's bot. With neither provider, inline serves 30-second previews.
 
 1. Get `TG_API_ID` and `TG_API_HASH` from [my.telegram.org](https://my.telegram.org)
    → *API development tools*.
@@ -147,6 +183,16 @@ malicious — and it would send your requests there silently. Pick one yourself:
 - Prefer one with **inline mode** (`@thatbot query` shows results) and set
   `DEEZER_BOT_MODE=inline`. That mode is far more reliable, because Telegram tells
   us exactly which message the result produced.
+- **Check whether it needs a command word.** Several bots do. `@DeezLoad2bot`,
+  for example, answers `.trk <query>` and returns *nothing* for a bare query —
+  which looks identical to "the song is unavailable". Set it as:
+
+  ```
+  DEEZER_BOT_INLINE_PREFIX=.trk
+  ```
+
+  (with the trailing space). Type `@thatbot ` in Telegram yourself and see what
+  it expects before configuring it here.
 - If it only answers in a private chat, use `DEEZER_BOT_MODE=chat`. This waits for
   the first audio reply and presses the first button if it asks a question — a
   heuristic that will not fit every bot.
@@ -202,6 +248,10 @@ Everything lives in `.env` — see [`.env.example`](.env.example) for the annota
 | `CACHE_CHANNEL_ID` | — | `-100…`; bot must be admin. Without it, previews only |
 | `DEFAULT_LANG` | — | `en` or `fa`; used when the user's Telegram language is neither |
 | `RELAY_ENABLED` | — | `false` by default. See the warning above |
+| `DEEZER_BOT_INLINE_PREFIX` | — | Command word some relay bots need, e.g. `.trk ` for @DeezLoad2bot |
+| `YTDLP_ENABLED` | — | Fallback downloader, on by default |
+| `YTDLP_PROXY` | — | Separate proxy for YouTube, which blocks datacenter IPs hard |
+| `VERIFY_WITH_SHAZAM` | — | Re-identify downloads before caching them. On by default |
 | `RAPIDAPI_KEY` | — | Optional Shazam fallback if the free path fails |
 | `TG_PROXY` | — | Proxy for **all** Telegram traffic, if it is blocked from your server |
 | `SEARCH_LIMIT` | — | Results per page, clamped to Telegram's max of 50 |
@@ -260,7 +310,10 @@ Do **not** delete the cache channel — the stored `file_id`s point at it.
 | Recognition always fails | ffmpeg missing — the Docker image includes it; a bare-metal run needs it installed |
 | `unable to open database file` | The data directory isn't writable by uid 10001. Use the named volume (default), or `sudo chown -R 10001:10001 data` if you switched to a bind mount |
 | Inline panel is empty | Nothing is cached yet. Check the admin panel's prefetch line: if it says `off`, set up the relay + cache channel; if it shows a queue, wait for it to drain |
-| Inline shows 30-second clips | The relay isn't active, so previews are the fallback. The start-up log says exactly which piece is missing |
+| Inline shows 30-second clips | No provider is active, so previews are the fallback. The start-up log says exactly which piece is missing |
+| Relay always returns nothing | The bot probably needs a command word — set `DEEZER_BOT_INLINE_PREFIX` (e.g. `.trk `) |
+| Tracks fetched but never cached | They're failing verification. The log gives the reason per track (`duration_mismatch`, `wrong_track`); loosen `VERIFY_DURATION_TOLERANCE` or set `VERIFY_WITH_SHAZAM=false` if it is too strict |
+| yt-dlp downloads fail on the server | YouTube blocks datacenter IPs. Set `YTDLP_PROXY`, and rebuild periodically so yt-dlp is current |
 | Bot doesn't send a file in PM | Working as intended — inline is the only delivery path |
 | Admin button not showing | Your ID is not in `ADMIN_IDS`, or you edited `.env` without restarting |
 | Persian artist finds nothing | Not in the alias table yet — add it (see above) |
@@ -282,8 +335,10 @@ app/
 │   ├── translit.py      Persian normalisation and alias table
 │   ├── shazam.py        shazamio, with RapidAPI fallback
 │   ├── audio.py         ffmpeg transcoding
-│   ├── relay.py         Telethon userbot
-│   ├── prefetch.py      background queue that fills the inline cache
+│   ├── relay.py         Telethon userbot (provider 1)
+│   ├── ytdlp.py         YouTube fallback + Deezer tagging (provider 2)
+│   ├── verify.py        duration + Shazam checks before caching
+│   ├── prefetch.py      background queue and the provider chain
 │   └── ingest.py        userbot → Bot API hand-off
 ├── handlers/            start, inline, recognize, join, errors, admin/
 └── keyboards/, views.py, filters.py
@@ -324,10 +379,11 @@ pre-installed in the image so pip does not have to fetch them separately.
 pip install -r requirements.txt pytest pytest-asyncio && pytest -q
 ```
 
-204 tests covering i18n parity, Persian aliasing, inline result construction
+236 tests covering i18n parity, Persian aliasing, inline result construction
 (cached-only vs preview fallback, the 50-result cap, duration correctness), the
-prefetch queue (dedupe, bounding, give-up-after-N-failures, worker survival),
-the database layer, config parsing, and the relay hand-off race.
+prefetch queue (dedupe, bounding, give-up-after-N-failures, worker survival,
+provider fallback), verification (both gates, plus the cases where it must
+*not* reject), the database layer, config parsing, and the relay hand-off race.
 
 `tests/test_dispatch.py` is the one worth knowing about: it feeds synthetic
 Updates through the **real** Dispatcher with Telegram mocked out, which is the
@@ -394,6 +450,19 @@ docker compose up -d --build
 > ده‌ها ثانیه طول می‌کشد. پس این‌لاین فقط آهنگ‌هایی را نشان می‌دهد که از قبل کش
 > شده‌اند، و بقیه را به صف پس‌زمینه می‌سپارد. چند ثانیه بعد که دوباره جستجو کنید،
 > آنجا هستند. یعنی ربات هرچه بیشتر استفاده شود بهتر می‌شود.
+
+> **اگر ربات ریلی پیشوند بخواهد:** بعضی ربات‌ها بدون کلمهٔ دستور هیچ نتیجه‌ای
+> برنمی‌گردانند. مثلاً `@DeezLoad2bot` به `.trk <عبارت>` جواب می‌دهد و برای
+> عبارت خالی هیچی برنمی‌گرداند — که دقیقاً شبیه «آهنگ موجود نیست» به نظر می‌رسد.
+> در این حالت `DEEZER_BOT_INLINE_PREFIX=.trk ` را تنظیم کنید (با فاصلهٔ آخر).
+
+> **ربات دوم (yt-dlp):** اگر ربات ریلی آهنگ را نداشته باشد، ربات خودش از یوتیوب
+> دانلود می‌کند. اطلاعات آهنگ و کاور از دیزر نوشته می‌شود نه از یوتیوب — چون
+> تصویر بندانگشتی در این‌لاین از کاور داخل خود فایل می‌آید.
+
+> **بررسی صحت:** هر فایل قبل از ذخیره شدن بررسی می‌شود: اول مدت‌زمان با عدد دیزر
+> مقایسه می‌شود، بعد خود فایل شزم می‌شود تا مطمئن شویم همان آهنگ است. چون کش
+> دائمی است، یک فایل اشتباه برای همیشه به همهٔ کاربران بعدی داده می‌شود.
 
 برای فعال‌سازی، `TG_API_ID` و `TG_API_HASH` را از [my.telegram.org](https://my.telegram.org) بگیرید و اجرا کنید:
 

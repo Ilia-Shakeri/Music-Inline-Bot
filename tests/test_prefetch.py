@@ -15,10 +15,13 @@ import pytest_asyncio
 
 from app.db import repo
 from app.db.engine import Database
+from pathlib import Path
+
 from app.services.deezer import Track
 from app.services.ingest import IngestedAudio
 from app.services.prefetch import PrefetchService
 from app.services.relay import RelayResult
+from app.services.verify import Verdict
 
 
 def track(i: int) -> Track:
@@ -55,6 +58,49 @@ class FakeRelay:
         return RelayResult(ingested=ingested(index))
 
 
+class FakeYtdlp:
+    """Fallback provider. `enabled=False` means the chain stops at the relay."""
+
+    def __init__(self, *, enabled=False, result=None):
+        self.enabled = enabled
+        self._result = result
+        self.requested: list[str] = []
+
+    async def fetch(self, track):
+        self.requested.append(track.label)
+        return self._result
+
+
+class FakeVerifier:
+    """Accepts everything unless told otherwise."""
+
+    def __init__(self, *, ok=True, use_shazam=False):
+        self.ok = ok
+        self.use_shazam = use_shazam
+        self.checked: list = []
+
+    def check_duration(self, duration, track):
+        return Verdict.passed() if self.ok else Verdict.failed("duration_mismatch")
+
+    async def check(self, path, track):
+        self.checked.append(track.id)
+        return Verdict.passed() if self.ok else Verdict.failed("wrong_track")
+
+
+def build(db, relay=None, ytdlp=None, verifier=None, channel=-100123, bot=None):
+    service = PrefetchService(
+        db,
+        relay or FakeRelay(),
+        ytdlp or FakeYtdlp(),
+        verifier or FakeVerifier(),
+        channel,
+        Path("."),
+    )
+    if bot is not None:
+        service.set_bot(bot)
+    return service
+
+
 @pytest_asyncio.fixture
 async def db(tmp_path):
     database = Database(tmp_path / "p.sqlite3")
@@ -71,7 +117,7 @@ async def drain(service: PrefetchService, timeout: float = 2.0) -> None:
 @pytest.mark.asyncio
 async def test_fetches_and_caches(db):
     relay = FakeRelay()
-    service = PrefetchService(db, relay, -100123)
+    service = build(db, relay)
     await service.start()
     try:
         assert await service.enqueue([track(1), track(2)]) == 2
@@ -88,7 +134,7 @@ async def test_fetches_and_caches(db):
 async def test_already_cached_tracks_are_not_refetched(db):
     await repo.put_cached(db, "1", "EXISTING")
     relay = FakeRelay()
-    service = PrefetchService(db, relay, -100123)
+    service = build(db, relay)
     await service.start()
     try:
         assert await service.enqueue([track(1)]) == 0
@@ -103,7 +149,7 @@ async def test_the_same_track_is_not_queued_twice_while_in_flight(db):
     """Every keystroke re-runs the search; without dedupe the queue would fill
     with copies of the song the user is still typing."""
     relay = FakeRelay(delay=0.2)
-    service = PrefetchService(db, relay, -100123)
+    service = build(db, relay)
     await service.start()
     try:
         first = await service.enqueue([track(1), track(2)])
@@ -118,7 +164,7 @@ async def test_the_same_track_is_not_queued_twice_while_in_flight(db):
 @pytest.mark.asyncio
 async def test_a_track_the_relay_cannot_find_is_eventually_given_up_on(db):
     relay = FakeRelay(fail=True)
-    service = PrefetchService(db, relay, -100123)
+    service = build(db, relay)
     await service.start()
     try:
         for _ in range(5):
@@ -136,7 +182,7 @@ async def test_a_track_the_relay_cannot_find_is_eventually_given_up_on(db):
 async def test_queue_is_bounded(db):
     """An unbounded queue would outgrow one worker within minutes of real use."""
     relay = FakeRelay(delay=5)
-    service = PrefetchService(db, relay, -100123)
+    service = build(db, relay)
     await service.start()
     try:
         added = await service.enqueue([track(i) for i in range(1, 1000)])
@@ -147,24 +193,40 @@ async def test_queue_is_bounded(db):
 
 
 @pytest.mark.asyncio
-async def test_nothing_is_queued_when_the_relay_is_unavailable(db):
+async def test_a_disconnected_relay_does_not_stop_queueing(db):
+    """Queueing follows what is *configured*, not what is momentarily up: the
+    relay may reconnect, and yt-dlp may cover for it in the meantime."""
     relay = FakeRelay(available=False)
-    service = PrefetchService(db, relay, -100123)
+    service = build(db, relay, FakeYtdlp(enabled=True))
     await service.start()
     try:
-        assert await service.enqueue([track(1)]) == 0
-        assert relay.requested == []
+        assert await service.enqueue([track(1)]) == 1
+        await drain(service)
+        assert relay.requested == []  # never asked, it was down
     finally:
         await service.stop()
 
 
 @pytest.mark.asyncio
-async def test_enabled_requires_both_a_relay_and_a_cache_channel(db):
+async def test_nothing_is_queued_when_no_provider_is_configured(db):
+    service = build(db, FakeRelay(configured=False), FakeYtdlp(enabled=False))
+    await service.start()
+    try:
+        assert await service.enqueue([track(1)]) == 0
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_enabled_requires_a_cache_channel_and_some_provider(db):
     """Either one missing means nothing can ever be cached, and the inline
     handler must fall back to previews rather than show an empty panel."""
-    assert PrefetchService(db, FakeRelay(), -100123).enabled is True
-    assert PrefetchService(db, FakeRelay(), None).enabled is False
-    assert PrefetchService(db, FakeRelay(configured=False), -100123).enabled is False
+    assert build(db, FakeRelay()).enabled is True
+    assert build(db, FakeRelay(), channel=None).enabled is False
+    # Relay off but yt-dlp on is still a working chain.
+    assert build(db, FakeRelay(configured=False), FakeYtdlp(enabled=True)).enabled is True
+    # Neither provider means nothing can ever be cached.
+    assert build(db, FakeRelay(configured=False), FakeYtdlp(enabled=False)).enabled is False
 
 
 @pytest.mark.asyncio
@@ -178,7 +240,7 @@ async def test_worker_survives_a_failing_fetch(db):
                 raise RuntimeError("boom")
             return RelayResult(ingested=ingested(2))
 
-    service = PrefetchService(db, Exploding(), -100123)
+    service = build(db, Exploding())
     await service.start()
     try:
         await service.enqueue([track(1), track(2)])
@@ -190,7 +252,118 @@ async def test_worker_survives_a_failing_fetch(db):
 
 @pytest.mark.asyncio
 async def test_stop_is_idempotent(db):
-    service = PrefetchService(db, FakeRelay(), -100123)
+    service = build(db)
     await service.start()
     await service.stop()
     await service.stop()
+
+
+# --- provider chain ---------------------------------------------------------
+
+
+class FakeBot:
+    """Captures the cache-channel upload and hands back a file_id."""
+
+    def __init__(self):
+        self.uploads: list = []
+
+    async def send_audio(self, chat_id, audio, **kwargs):
+        self.uploads.append((chat_id, kwargs.get("title")))
+
+        class _Audio:
+            file_id = "UPLOADED_ID"
+            file_unique_id = "UPLOADED_UNIQ"
+            duration = 200
+            file_size = 4096
+
+        class _Msg:
+            audio = _Audio()
+
+        return _Msg()
+
+    async def delete_message(self, chat_id, message_id):
+        return True
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_takes_over_when_the_relay_has_nothing(db, tmp_path):
+    from app.services.ytdlp import YtdlpResult
+
+    downloaded = tmp_path / "song.mp3"
+    downloaded.write_bytes(b"x" * 4096)
+
+    relay = FakeRelay(fail=True)
+    ytdlp = FakeYtdlp(
+        enabled=True, result=YtdlpResult(path=downloaded, duration=200, source_url="u")
+    )
+    bot = FakeBot()
+    service = build(db, relay, ytdlp, bot=bot)
+    await service.start()
+    try:
+        await service.enqueue([track(1)])
+        await drain(service)
+
+        assert relay.requested == ["Artist - Song 1"], "relay must be tried first"
+        assert ytdlp.requested == ["Artist - Song 1"], "yt-dlp must be the fallback"
+        assert (await repo.get_cached(db, "1")).file_id == "UPLOADED_ID"
+        assert bot.uploads and bot.uploads[0][0] == -100123
+        assert not downloaded.exists(), "the temp file must be cleaned up"
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_is_not_used_when_the_relay_succeeds(db):
+    ytdlp = FakeYtdlp(enabled=True)
+    service = build(db, FakeRelay(), ytdlp)
+    await service.start()
+    try:
+        await service.enqueue([track(1)])
+        await drain(service)
+        assert ytdlp.requested == []
+        assert (await repo.get_cached(db, "1")).file_id == "FILE1"
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_fails_verification_is_never_cached(db, tmp_path):
+    """The whole point of verifying: a wrong file here would be served to every
+    future user forever."""
+    from app.services.ytdlp import YtdlpResult
+
+    downloaded = tmp_path / "wrong.mp3"
+    downloaded.write_bytes(b"x" * 4096)
+
+    ytdlp = FakeYtdlp(
+        enabled=True, result=YtdlpResult(path=downloaded, duration=200, source_url="u")
+    )
+    bot = FakeBot()
+    service = build(
+        db, FakeRelay(fail=True), ytdlp, FakeVerifier(ok=False), bot=bot
+    )
+    await service.start()
+    try:
+        await service.enqueue([track(1)])
+        await drain(service)
+
+        assert await repo.get_cached(db, "1") is None
+        assert bot.uploads == [], "a rejected file must not reach the cache channel"
+        assert service.stats["rejected"] == 1
+        assert not downloaded.exists()
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_relay_result_is_removed_from_the_channel(db):
+    bot = FakeBot()
+    service = build(db, FakeRelay(), verifier=FakeVerifier(ok=False), bot=bot)
+    await service.start()
+    try:
+        await service.enqueue([track(1)])
+        await drain(service)
+        assert await repo.get_cached(db, "1") is None
+        assert service.stats["rejected"] == 1
+    finally:
+        await service.stop()

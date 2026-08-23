@@ -14,3 +14,9 @@ python-dotenv>=1.0.1,<2.0
 #                    but socks5:// needs this connector)
 python-socks[asyncio]>=2.4.3,<3.0
 aiohttp-socks>=0.10.1,<0.13
+
+# Fallback downloader. Pure Python, zero dependencies, ships a py3-none-any wheel.
+# Deliberately NOT pinned to an exact version: YouTube changes constantly and a
+# pinned yt-dlp goes stale and simply stops working. Rebuild the image
+# periodically (docker compose build --pull --no-cache) to pick up fixes.
+yt-dlp>=2026.8.19

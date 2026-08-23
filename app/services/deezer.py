@@ -74,10 +74,15 @@ def _parse_track(raw: dict[str, Any]) -> Track | None:
         album = album_obj.get("title", "") if isinstance(album_obj, dict) else str(album_obj)
         cover = ""
         if isinstance(album_obj, dict):
+            # Prefer the 500x500 art. It gets embedded into downloaded files and
+            # Telegram renders that as the inline result's thumbnail, so the
+            # 250x250 `cover_medium` visibly under-resolves on modern screens.
+            # `cover_xl` (1000x1000) is not worth the extra bytes in every MP3.
             cover = (
-                album_obj.get("cover_medium")
+                album_obj.get("cover_big")
+                or album_obj.get("cover_medium")
+                or album_obj.get("cover_xl")
                 or album_obj.get("cover")
-                or album_obj.get("cover_big")
                 or ""
             )
 

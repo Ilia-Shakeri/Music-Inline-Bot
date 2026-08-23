@@ -31,6 +31,8 @@ from app.services.deezer import DeezerClient
 from app.services.ingest import ChannelIngest
 from app.services.prefetch import PrefetchService
 from app.services.relay import RelayService
+from app.services.verify import Verifier
+from app.services.ytdlp import YtdlpDownloader
 from app.services.shazam import ShazamService
 
 logger = logging.getLogger("app")
@@ -96,13 +98,30 @@ async def run(config: Config) -> None:
     )
     await relay.start()
 
-    prefetch = PrefetchService(db, relay, config.cache_channel_id)
-    await prefetch.start()
+    ytdlp = YtdlpDownloader(config.ytdlp, work_dir)
+    if config.ytdlp.enabled and not await ytdlp.available():
+        logger.warning(
+            "YTDLP_ENABLED is on but the yt-dlp binary was not found. The "
+            "fallback downloader is inactive; only the relay can fill the cache."
+        )
+
+    verifier = Verifier(config.verify, shazam, work_dir)
+    prefetch = PrefetchService(
+        db, relay, ytdlp, verifier, config.cache_channel_id, work_dir
+    )
 
     if prefetch.enabled:
+        providers = []
+        if relay.configured:
+            providers.append(f"relay(@{config.relay.bot_username})")
+        if config.ytdlp.enabled:
+            providers.append("yt-dlp")
         logger.info(
-            "Inline mode will serve full cached tracks; anything not cached yet "
-            "is fetched in the background."
+            "Inline serves full cached tracks. Providers, in order: %s. "
+            "Verification: duration ±%ss%s.",
+            " -> ".join(providers),
+            config.verify.duration_tolerance,
+            " + Shazam" if config.verify.use_shazam else "",
         )
     else:
         # This is the whole delivery mechanism, so be blunt about it: without a
@@ -126,6 +145,9 @@ async def run(config: Config) -> None:
         session=_build_session(config.proxy),
     )
 
+    prefetch.set_bot(bot)
+    await prefetch.start()
+
     dispatcher = Dispatcher(
         storage=MemoryStorage(),
         # Injected into every handler that declares a matching parameter name.
@@ -133,6 +155,7 @@ async def run(config: Config) -> None:
         shazam=shazam,
         relay=relay,
         prefetch=prefetch,
+        verifier=verifier,
         ingest=ingest,
         work_dir=work_dir,
     )

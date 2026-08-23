@@ -84,6 +84,9 @@ class RelayConfig:
     bot_username: str
     mode: str
     timeout: int
+    #: Some relay bots want a command word before the query in inline mode --
+    #: @DeezLoad2bot needs ".trk " or it returns nothing at all.
+    inline_prefix: str
 
     @property
     def usable(self) -> bool:
@@ -111,6 +114,28 @@ class RelayConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class YtdlpConfig:
+    """Fallback downloader, used when the relay bot has nothing."""
+
+    enabled: bool
+    proxy: str
+    #: Refuse anything longer than this; a 40-minute "full album" upload is not
+    #: the track we asked for and would blow past the Bot API upload limit.
+    max_duration: int
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyConfig:
+    """How hard to check that a downloaded file is the song we asked for."""
+
+    #: Seconds a file's length may differ from Deezer's before it is rejected.
+    duration_tolerance: int
+    #: Re-identify the downloaded audio with Shazam and compare title/artist.
+    #: Catches covers, remixes and live versions that pass the duration check.
+    use_shazam: bool
+
+
+@dataclass(frozen=True, slots=True)
 class ShazamConfig:
     rapidapi_key: str
     rapidapi_host: str
@@ -133,6 +158,8 @@ class Config:
     proxy: str
     relay: RelayConfig
     shazam: ShazamConfig
+    ytdlp: YtdlpConfig
+    verify: VerifyConfig
 
     def is_admin(self, user_id: int | None) -> bool:
         return user_id is not None and user_id in self.admin_ids
@@ -186,9 +213,19 @@ def load_config() -> Config:
             bot_username=_str("DEEZER_BOT_USERNAME").lstrip("@"),
             mode=mode,
             timeout=max(5, _int("RELAY_TIMEOUT", 90)),
+            inline_prefix=os.getenv("DEEZER_BOT_INLINE_PREFIX", ""),
         ),
         shazam=ShazamConfig(
             rapidapi_key=_str("RAPIDAPI_KEY"),
             rapidapi_host=_str("RAPIDAPI_SHAZAM_HOST", "shazam.p.rapidapi.com"),
+        ),
+        ytdlp=YtdlpConfig(
+            enabled=_bool("YTDLP_ENABLED", True),
+            proxy=_str("YTDLP_PROXY"),
+            max_duration=max(60, _int("YTDLP_MAX_DURATION", 900)),
+        ),
+        verify=VerifyConfig(
+            duration_tolerance=max(0, _int("VERIFY_DURATION_TOLERANCE", 8)),
+            use_shazam=_bool("VERIFY_WITH_SHAZAM", True),
         ),
     )
