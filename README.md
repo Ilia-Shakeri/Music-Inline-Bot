@@ -209,11 +209,25 @@ docker compose restart
 docker compose up -d --build
 ```
 
-**Backups.** Everything that matters is one SQLite file:
+**Backups.** Everything that matters is one SQLite file, held in the named
+volume `botdata`:
 
 ```bash
-cp data/bot.sqlite3 backup-$(date +%F).sqlite3
+docker compose cp bot:/app/data/bot.sqlite3 ./backup-$(date +%F).sqlite3
 ```
+
+> The data directory is a **named volume**, not a bind mount, and deliberately
+> so: the container runs as non-root `botuser` (uid 10001), and a bind mount
+> would hand it a host directory owned by root, so SQLite could not create its
+> file (`unable to open database file`). Docker seeds a named volume from the
+> image with ownership intact, so it just works.
+>
+> If you would rather have the file on the host, swap the volume line in
+> `docker-compose.yml` for `- ./data:/app/data` and run once:
+> `mkdir -p data && sudo chown -R 10001:10001 data`.
+
+`docker compose down` keeps the volume; **`docker compose down -v` deletes it**,
+along with every user and cached track.
 
 Do **not** delete the cache channel — the stored `file_id`s point at it.
 
@@ -228,6 +242,7 @@ Do **not** delete the cache channel — the stored `file_id`s point at it.
 | `Could not reach api.telegram.org` | Server can't reach Telegram — set `TG_PROXY` |
 | Full tracks never arrive | Bot is not **admin** in the cache channel, so no `channel_post` arrives. Logs show `no waiter; ignored` or a relay timeout |
 | Recognition always fails | ffmpeg missing — the Docker image includes it; a bare-metal run needs it installed |
+| `unable to open database file` | The data directory isn't writable by uid 10001. Use the named volume (default), or `sudo chown -R 10001:10001 data` if you switched to a bind mount |
 | Admin button not showing | Your ID is not in `ADMIN_IDS`, or you edited `.env` without restarting |
 | Persian artist finds nothing | Not in the alias table yet — add it (see above) |
 
@@ -394,6 +409,7 @@ docker compose run --rm bot python scripts/gen_session.py
 | به تلگرام وصل نمی‌شود | سرور به تلگرام دسترسی ندارد — `TG_PROXY` را تنظیم کنید |
 | آهنگ کامل نمی‌آید | ربات در کانال کش ادمین نیست |
 | تشخیص آهنگ کار نمی‌کند | ffmpeg نصب نیست (در ایمیج داکر هست) |
+| خطای `unable to open database file` | پوشهٔ داده برای کاربر uid 10001 قابل نوشتن نیست — از ولوم پیش‌فرض استفاده کنید |
 | دکمهٔ مدیریت نمایش داده نمی‌شود | آیدی شما در `ADMIN_IDS` نیست، یا بعد از ویرایش `.env` ربات ری‌استارت نشده |
 
 ## پشتیبان‌گیری
@@ -401,7 +417,15 @@ docker compose run --rm bot python scripts/gen_session.py
 تمام اطلاعات در یک فایل SQLite است:
 
 ```bash
-cp data/bot.sqlite3 backup.sqlite3
+docker compose cp bot:/app/data/bot.sqlite3 ./backup.sqlite3
 ```
+
+> اطلاعات در یک ولوم با نام `botdata` نگهداری می‌شود (نه پوشهٔ روی هاست). دلیلش
+> این است که کانتینر با کاربر غیر روت اجرا می‌شود و اگر پوشهٔ هاست را مستقیم وصل
+> کنیم، مالکیت آن root می‌شود و ربات نمی‌تواند فایل دیتابیس را بسازد.
+>
+> دستور `docker compose down -v` ولوم را **پاک می‌کند** و همهٔ کاربران و
+> آهنگ‌های ذخیره‌شده از بین می‌روند. برای توقف ساده از `docker compose down`
+> استفاده کنید.
 
 کانال کش را حذف نکنید — شناسه‌های فایل‌های ذخیره‌شده به آن اشاره می‌کنند.

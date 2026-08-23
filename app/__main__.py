@@ -20,7 +20,7 @@ from aiogram.exceptions import TelegramNetworkError, TelegramUnauthorizedError
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from app.config import Config, ConfigError, load_config
-from app.db.engine import Database
+from app.db.engine import Database, DatabaseUnavailable
 from app.handlers import router as root_router
 from app.middlewares.context import ContextMiddleware
 from app.middlewares.force_join import ForceJoinMiddleware
@@ -74,7 +74,11 @@ async def run(config: Config) -> None:
         )
 
     db = Database(config.db_path)
-    await db.connect()
+    try:
+        await db.connect()
+    except DatabaseUnavailable as exc:
+        logger.error("%s", exc)
+        raise SystemExit(1) from None
 
     deezer = DeezerClient()
     await deezer.start()
