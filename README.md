@@ -11,24 +11,39 @@ A Telegram music bot with **inline search**, **Shazam song recognition**, and a
 
 | Feature | How it works |
 |---|---|
-| 🔎 **Inline search** | Type `@yourbot song name` in **any** chat and send a track without leaving the conversation |
-| 🎧 **Song recognition** | Send a voice message, audio file or video — it identifies the track via Shazam |
+| 🔎 **Inline search** | Type `@yourbot song name` in **any** chat and send the **full track** without leaving the conversation |
+| 🎧 **Song recognition** | Send a voice message, audio file or video — it replies with the title and artist as text |
 | 🌐 **English / Persian** | Full UI in both, switchable any time. Persian artist names are handled specially (see below) |
-| ⬇️ **Full tracks** | Optional relay through a Deezer bot; results are cached forever as Telegram `file_id`s |
+| ⬇️ **Full tracks only** | Every inline result is a complete file, never a preview, served from Telegram's own storage |
+| 🚫 **No files in private chat** | The bot never sends audio in a PM. Inline is the only delivery path, by design |
 | 🛠 **Admin panel** | Stats, broadcast, user management and force-join channels — visible only to IDs in `.env` |
 
-### The caching idea
+### How delivery works
 
-Deezer's public API gives 30-second previews for free. Full tracks come from the
-optional relay. Both feed **one cache**:
+Inline mode must answer within a couple of seconds, but pulling a full track
+through the relay takes tens of seconds. The two cannot happen in one request —
+so they are separated:
 
 ```
 inline query ──► Deezer search ──► cached?  ──yes──► full track, instant, zero bandwidth
-                                   └────────no───► 30-second preview
+                                   └────────no───► queued for background prefetch
+                                                    (not shown this time)
 ```
 
-The first time anyone pulls a track in full it is cached, and from then on it is
-instant for **everyone**, inline included. The bot gets faster the more it is used.
+A single background worker drains that queue, fetches each track through the
+relay, and stores the resulting `file_id`. By the time the user finishes typing —
+or searches that artist again — the tracks are there. **The bot gets better the
+more it is used.**
+
+Serving only cached files is also what makes the panel *look* right. A cached MP3
+carries its own embedded cover art and Telegram renders it as the result's
+thumbnail. Neither `InlineQueryResultAudio` nor `InlineQueryResultCachedAudio`
+has a thumbnail field, so artwork can **only** come from inside the file.
+
+> **This means the relay is required, not optional.** Without it nothing can ever
+> be cached. If the relay or `CACHE_CHANNEL_ID` is missing the bot falls back to
+> 30-second Deezer previews so it is not completely dead, and says so loudly at
+> start-up — but you will not get the experience above until both are set up.
 
 ---
 
@@ -79,9 +94,10 @@ The **🛠 Admin panel** button then appears on `/start` for those users only, a
 `/admin` opens it. Every admin action is re-checked server-side, so hiding the
 button is not the security boundary — the ID list is.
 
-### 3. Cache channel (recommended)
+### 3. Cache channel (required for full tracks)
 
-Needed for full-track caching; skip it and the bot serves previews only.
+This is where fetched tracks live; their `file_id`s are what inline serves.
+Skip it and the bot can only serve 30-second previews.
 
 1. Create a **private channel**.
 2. Add your bot as an **administrator** (it needs "Post messages").
@@ -105,9 +121,9 @@ Needed for full-track caching; skip it and the bot serves previews only.
 > It is also fragile by nature: it depends on a bot nobody here controls
 > continuing to exist and answer in the same format.
 >
-> **You do not need this.** With `RELAY_ENABLED=false` the bot is fully
-> functional on 30-second previews, and every failure in the relay falls back to
-> a preview rather than an error.
+> **Without it you get previews, not full tracks.** With `RELAY_ENABLED=false`
+> the bot still runs and inline still returns results, but they are 30-second
+> Deezer previews. Full-track delivery needs the relay *and* `CACHE_CHANNEL_ID`.
 
 1. Get `TG_API_ID` and `TG_API_HASH` from [my.telegram.org](https://my.telegram.org)
    → *API development tools*.
@@ -243,6 +259,9 @@ Do **not** delete the cache channel — the stored `file_id`s point at it.
 | Full tracks never arrive | Bot is not **admin** in the cache channel, so no `channel_post` arrives. Logs show `no waiter; ignored` or a relay timeout |
 | Recognition always fails | ffmpeg missing — the Docker image includes it; a bare-metal run needs it installed |
 | `unable to open database file` | The data directory isn't writable by uid 10001. Use the named volume (default), or `sudo chown -R 10001:10001 data` if you switched to a bind mount |
+| Inline panel is empty | Nothing is cached yet. Check the admin panel's prefetch line: if it says `off`, set up the relay + cache channel; if it shows a queue, wait for it to drain |
+| Inline shows 30-second clips | The relay isn't active, so previews are the fallback. The start-up log says exactly which piece is missing |
+| Bot doesn't send a file in PM | Working as intended — inline is the only delivery path |
 | Admin button not showing | Your ID is not in `ADMIN_IDS`, or you edited `.env` without restarting |
 | Persian artist finds nothing | Not in the alias table yet — add it (see above) |
 
@@ -263,9 +282,10 @@ app/
 │   ├── translit.py      Persian normalisation and alias table
 │   ├── shazam.py        shazamio, with RapidAPI fallback
 │   ├── audio.py         ffmpeg transcoding
-│   ├── relay.py         Telethon userbot (optional)
+│   ├── relay.py         Telethon userbot
+│   ├── prefetch.py      background queue that fills the inline cache
 │   └── ingest.py        userbot → Bot API hand-off
-├── handlers/            start, inline, search, recognize, download, admin/
+├── handlers/            start, inline, recognize, join, errors, admin/
 └── keyboards/, views.py, filters.py
 ```
 
@@ -304,9 +324,10 @@ pre-installed in the image so pip does not have to fetch them separately.
 pip install -r requirements.txt pytest pytest-asyncio && pytest -q
 ```
 
-205 tests covering i18n parity, Persian aliasing, inline result construction
-(cache branch, the 50-result cap, duration correctness), the database layer,
-config parsing, and the relay hand-off race.
+204 tests covering i18n parity, Persian aliasing, inline result construction
+(cached-only vs preview fallback, the 50-result cap, duration correctness), the
+prefetch queue (dedupe, bounding, give-up-after-N-failures, worker survival),
+the database layer, config parsing, and the relay hand-off race.
 
 `tests/test_dispatch.py` is the one worth knowing about: it feeds synthetic
 Updates through the **real** Dispatcher with Telegram mocked out, which is the
@@ -329,9 +350,10 @@ silently dead code.
 | قابلیت | توضیح |
 |---|---|
 | 🔎 **جستجوی این‌لاین** | در **هر چتی** بنویسید `@نام‌ربات نام آهنگ` و بدون خروج از گفتگو آهنگ بفرستید |
-| 🎧 **تشخیص آهنگ** | یک ویس، فایل صوتی یا ویدیو بفرستید تا آهنگ را تشخیص دهد |
+| 🎧 **تشخیص آهنگ** | یک ویس، فایل صوتی یا ویدیو بفرستید تا نام آهنگ و خواننده را به صورت متن بگوید |
 | 🌐 **دو زبانه** | فارسی و انگلیسی، با امکان تغییر در هر لحظه |
-| ⬇️ **آهنگ کامل** | از طریق ریلی اختیاری؛ هر آهنگ یک‌بار گرفته و برای همیشه ذخیره می‌شود |
+| ⬇️ **فقط آهنگ کامل** | هر نتیجهٔ این‌لاین یک فایل کامل است، نه پیش‌نمایش |
+| 🚫 **بدون ارسال فایل در پیوی** | ربات هرگز در چت خصوصی فایل نمی‌فرستد؛ تنها راه تحویل، این‌لاین است |
 | 🛠 **پنل مدیریت** | آمار، پیام همگانی، مدیریت کاربران و کانال‌های عضویت اجباری |
 
 ## راه‌اندازی سریع
@@ -364,8 +386,14 @@ docker compose up -d --build
 > وارد شود. این کار **خلاف قوانین تلگرام است و ممکن است باعث محدود یا مسدود شدن
 > آن اکانت شود.** حتماً از یک **شمارهٔ دوم** استفاده کنید، نه شمارهٔ اصلی خودتان.
 >
-> **این بخش اختیاری است.** با `RELAY_ENABLED=false` ربات کاملاً کار می‌کند و
-> پیش‌نمایش ۳۰ ثانیه‌ای می‌دهد.
+> **بدون این بخش فقط پیش‌نمایش می‌گیرید، نه آهنگ کامل.** با
+> `RELAY_ENABLED=false` ربات کار می‌کند ولی نتایج این‌لاین پیش‌نمایش ۳۰ ثانیه‌ای
+> هستند. برای آهنگ کامل، هم ریلی و هم `CACHE_CHANNEL_ID` لازم است.
+
+> **چطور کار می‌کند:** این‌لاین باید در چند ثانیه جواب بدهد ولی گرفتن آهنگ کامل
+> ده‌ها ثانیه طول می‌کشد. پس این‌لاین فقط آهنگ‌هایی را نشان می‌دهد که از قبل کش
+> شده‌اند، و بقیه را به صف پس‌زمینه می‌سپارد. چند ثانیه بعد که دوباره جستجو کنید،
+> آنجا هستند. یعنی ربات هرچه بیشتر استفاده شود بهتر می‌شود.
 
 برای فعال‌سازی، `TG_API_ID` و `TG_API_HASH` را از [my.telegram.org](https://my.telegram.org) بگیرید و اجرا کنید:
 
@@ -410,6 +438,9 @@ docker compose run --rm bot python scripts/gen_session.py
 | آهنگ کامل نمی‌آید | ربات در کانال کش ادمین نیست |
 | تشخیص آهنگ کار نمی‌کند | ffmpeg نصب نیست (در ایمیج داکر هست) |
 | خطای `unable to open database file` | پوشهٔ داده برای کاربر uid 10001 قابل نوشتن نیست — از ولوم پیش‌فرض استفاده کنید |
+| پنل این‌لاین خالی است | هنوز چیزی کش نشده. اگر ریلی فعال نیست آن را تنظیم کنید؛ اگر فعال است چند لحظه صبر کنید تا صف خالی شود |
+| فقط ۳۰ ثانیه پخش می‌شود | ریلی فعال نیست و ربات به پیش‌نمایش برگشته است |
+| در پیوی فایل نمی‌فرستد | درست کار می‌کند — تحویل فقط از راه این‌لاین است |
 | دکمهٔ مدیریت نمایش داده نمی‌شود | آیدی شما در `ADMIN_IDS` نیست، یا بعد از ویرایش `.env` ربات ری‌استارت نشده |
 
 ## پشتیبان‌گیری

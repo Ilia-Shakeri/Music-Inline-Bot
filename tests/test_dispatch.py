@@ -122,8 +122,24 @@ class StubRelay:
     configured = False
 
 
+class StubPrefetch:
+    """Stands in for PrefetchService.
+
+    `enabled` decides which branch the inline handler takes: True means
+    cached-only results, False means the no-relay preview fallback.
+    """
+
+    def __init__(self, enabled: bool = False):
+        self.enabled = enabled
+        self.queued: list = []
+
+    async def enqueue(self, tracks):
+        self.queued.extend(tracks)
+        return len(tracks)
+
+
 @pytest_asyncio.fixture
-async def harness(tmp_path, monkeypatch):
+async def harness(tmp_path, monkeypatch, request):
     monkeypatch.setenv("BOT_TOKEN", "123:TEST")
     monkeypatch.setenv("ADMIN_IDS", str(ADMIN_ID))
     monkeypatch.setenv("DB_PATH", str(tmp_path / "t.sqlite3"))
@@ -134,6 +150,12 @@ async def harness(tmp_path, monkeypatch):
     config = load_config()
     db = Database(config.db_path)
     await db.connect()
+
+    # Tests that want the cached-only path mark themselves with
+    # @pytest.mark.prefetch_enabled.
+    prefetch = StubPrefetch(
+        enabled=request.node.get_closest_marker("prefetch_enabled") is not None
+    )
 
     session = RecordingSession()
     bot = Bot(
@@ -147,6 +169,7 @@ async def harness(tmp_path, monkeypatch):
         deezer=StubDeezer(),
         shazam=None,
         relay=StubRelay(),
+        prefetch=prefetch,
         ingest=ChannelIngest(),
         work_dir=tmp_path,
     )
@@ -160,7 +183,7 @@ async def harness(tmp_path, monkeypatch):
     root_router._parent_router = None
     dispatcher.include_router(root_router)
 
-    yield dispatcher, bot, session, db
+    yield dispatcher, bot, session, db, prefetch
 
     root_router._parent_router = None
     await db.close()
@@ -187,7 +210,7 @@ async def feed(dispatcher, bot, update):
 
 @pytest.mark.asyncio
 async def test_start_registers_the_user_and_asks_for_a_language(harness):
-    dispatcher, bot, session, db = harness
+    dispatcher, bot, session, db, prefetch = harness
     await feed(dispatcher, bot, text_update("/start"))
 
     user = await repo.get_user(db, USER_ID)
@@ -201,7 +224,7 @@ async def test_start_registers_the_user_and_asks_for_a_language(harness):
 
 @pytest.mark.asyncio
 async def test_start_after_choosing_a_language_shows_the_menu(harness):
-    dispatcher, bot, session, db = harness
+    dispatcher, bot, session, db, prefetch = harness
     await repo.upsert_user(db, USER_ID, "Tester", None)
     await repo.set_lang(db, USER_ID, "en")
 
@@ -213,7 +236,7 @@ async def test_start_after_choosing_a_language_shows_the_menu(harness):
 
 @pytest.mark.asyncio
 async def test_persian_user_gets_persian_ui(harness):
-    dispatcher, bot, session, db = harness
+    dispatcher, bot, session, db, prefetch = harness
     await repo.upsert_user(db, USER_ID, "Tester", None)
     await repo.set_lang(db, USER_ID, "fa")
 
@@ -222,37 +245,35 @@ async def test_persian_user_gets_persian_ui(harness):
 
 
 @pytest.mark.asyncio
-async def test_plain_text_is_treated_as_a_search(harness):
-    dispatcher, bot, session, db = harness
+async def test_plain_text_in_pm_nudges_to_inline_and_sends_no_file(harness):
+    """The core rule of this bot: it never sends a file in a private chat."""
+    dispatcher, bot, session, db, prefetch = harness
     await repo.set_lang(db, (await repo.upsert_user(db, USER_ID, "T", None)).id, "en")
 
     await feed(dispatcher, bot, text_update("Adele"))
 
-    assert session.method_calls("SendMessage"), "no 'searching' message"
-    edits = session.method_calls("EditMessageText")
-    assert edits, "results were never rendered"
-    assert "Results for" in edits[-1].text
-    assert edits[-1].reply_markup is not None
-
-    events = await db.fetch_all("SELECT kind, query FROM stat_events")
-    assert ("search", "Adele") in [(e["kind"], e["query"]) for e in events]
+    assert session.method_calls("SendAudio") == [], "a file was sent in PM"
+    replies = session.method_calls("SendMessage")
+    assert len(replies) == 1
+    assert "inline search" in replies[0].text.lower()
+    # The button must carry the query the user typed, so one tap searches it.
+    button = replies[0].reply_markup.inline_keyboard[0][0]
+    assert button.switch_inline_query == "Adele"
 
 
 @pytest.mark.asyncio
-async def test_a_search_containing_html_does_not_break_the_send(harness):
-    """parse_mode is HTML globally, so '<3' must be escaped, not sent raw."""
-    dispatcher, bot, session, db = harness
+async def test_a_very_short_message_gets_an_empty_inline_button(harness):
+    dispatcher, bot, session, db, prefetch = harness
     await repo.set_lang(db, (await repo.upsert_user(db, USER_ID, "T", None)).id, "en")
 
-    await feed(dispatcher, bot, text_update("<3 & you"))
-    body = session.method_calls("SendMessage")[-1].text
-    assert "&lt;3" in body and "&amp;" in body
-    assert "<3" not in body
+    await feed(dispatcher, bot, text_update("a"))
+    button = session.method_calls("SendMessage")[0].reply_markup.inline_keyboard[0][0]
+    assert button.switch_inline_query == ""
 
 
 @pytest.mark.asyncio
 async def test_admin_command_is_refused_for_normal_users(harness):
-    dispatcher, bot, session, db = harness
+    dispatcher, bot, session, db, prefetch = harness
     await repo.set_lang(db, (await repo.upsert_user(db, USER_ID, "T", None)).id, "en")
 
     await feed(dispatcher, bot, text_update("/admin"))
@@ -265,7 +286,7 @@ async def test_admin_command_is_refused_for_normal_users(harness):
 
 @pytest.mark.asyncio
 async def test_admin_command_works_for_listed_ids(harness):
-    dispatcher, bot, session, db = harness
+    dispatcher, bot, session, db, prefetch = harness
     await repo.set_lang(db, (await repo.upsert_user(db, ADMIN_ID, "Boss", None)).id, "en")
 
     await feed(dispatcher, bot, text_update("/admin", user_id=ADMIN_ID))
@@ -274,7 +295,7 @@ async def test_admin_command_works_for_listed_ids(harness):
 
 @pytest.mark.asyncio
 async def test_banned_user_is_stopped_before_any_handler(harness):
-    dispatcher, bot, session, db = harness
+    dispatcher, bot, session, db, prefetch = harness
     await repo.upsert_user(db, USER_ID, "T", None)
     await repo.set_banned(db, USER_ID, True)
 
@@ -290,7 +311,7 @@ async def test_banned_user_is_stopped_before_any_handler(harness):
 async def test_force_join_prompts_instead_of_serving(harness):
     """Regression: outer middleware sees an Update, so the prompt used to be
     silently skipped and the user got nothing at all."""
-    dispatcher, bot, session, db = harness
+    dispatcher, bot, session, db, prefetch = harness
     await repo.set_lang(db, (await repo.upsert_user(db, USER_ID, "T", None)).id, "en")
     await repo.add_force_channel(db, -1001, "News", "newschan", None)
 
@@ -305,18 +326,22 @@ async def test_force_join_prompts_instead_of_serving(harness):
 
 @pytest.mark.asyncio
 async def test_force_join_does_not_apply_to_admins(harness):
-    dispatcher, bot, session, db = harness
+    dispatcher, bot, session, db, prefetch = harness
     await repo.set_lang(db, (await repo.upsert_user(db, ADMIN_ID, "Boss", None)).id, "en")
     await repo.add_force_channel(db, -1001, "News", "newschan", None)
 
     await feed(dispatcher, bot, text_update("Adele", user_id=ADMIN_ID))
-    assert session.method_calls("EditMessageText"), "admin should have been served"
+
+    replies = session.method_calls("SendMessage")
+    assert replies, "admin should have been served"
+    # The inline nudge, not the force-join prompt.
+    assert "inline search" in replies[-1].text.lower()
 
 
 @pytest.mark.asyncio
 async def test_ive_joined_button_replaces_the_prompt_with_the_menu(harness):
     """Without a handler this button was a no-op -- it looked broken to the user."""
-    dispatcher, bot, session, db = harness
+    dispatcher, bot, session, db, prefetch = harness
     await repo.set_lang(db, (await repo.upsert_user(db, USER_ID, "T", None)).id, "en")
     await repo.add_force_channel(db, -1001, "News", "newschan", None)
     session.is_channel_member = True  # they really did join
@@ -352,7 +377,7 @@ async def test_ive_joined_button_replaces_the_prompt_with_the_menu(harness):
 async def test_inline_queries_are_never_throttled(harness):
     """Telegram fires an inline_query per keystroke; throttling them would make
     the panel feel broken. This also used to be dead code."""
-    dispatcher, bot, session, db = harness
+    dispatcher, bot, session, db, prefetch = harness
     dispatcher.update.outer_middleware(ThrottleMiddleware(rate=5.0))
 
     for i in range(3):
@@ -376,93 +401,91 @@ async def test_inline_queries_are_never_throttled(harness):
     assert len(session.method_calls("AnswerInlineQuery")) == 3
 
 
-@pytest.mark.asyncio
-async def test_inline_query_answers_with_audio_results(harness):
-    dispatcher, bot, session, db = harness
-    update = Update(
-        update_id=10,
+def inline_update(query: str, update_id: int = 10, lang: str = "en") -> Update:
+    return Update(
+        update_id=update_id,
         inline_query=InlineQuery(
-            id="q1",
-            from_user=TgUser(id=USER_ID, is_bot=False, first_name="T", language_code="en"),
-            query="Adele",
+            id=f"q{update_id}",
+            from_user=TgUser(id=USER_ID, is_bot=False, first_name="T", language_code=lang),
+            query=query,
             offset="",
             chat_type="sender",
         ),
     )
-    await feed(dispatcher, bot, update)
 
-    answers = session.method_calls("AnswerInlineQuery")
-    assert len(answers) == 1
-    results = answers[0].results
-    assert results and all(r.type == "audio" for r in results)
-    assert answers[0].is_personal is True
-    assert answers[0].button is not None
+
+@pytest.mark.asyncio
+@pytest.mark.prefetch_enabled
+async def test_inline_serves_only_cached_full_tracks(harness):
+    dispatcher, bot, session, db, prefetch = harness
+    await repo.put_cached(db, "1", "CACHED_1", title="Song 1", performer="Adele")
+
+    await feed(dispatcher, bot, inline_update("Adele"))
+
+    results = session.method_calls("AnswerInlineQuery")[0].results
+    assert len(results) == 1
+    assert results[0].audio_file_id == "CACHED_1"
+    assert all(getattr(r, "audio_url", None) is None for r in results)
+
+
+@pytest.mark.asyncio
+@pytest.mark.prefetch_enabled
+async def test_uncached_hits_are_queued_for_prefetch(harness):
+    dispatcher, bot, session, db, prefetch = harness
+
+    await feed(dispatcher, bot, inline_update("Adele"))
+
+    # Nothing cached yet, so nothing to show -- but everything gets queued.
+    assert session.method_calls("AnswerInlineQuery")[0].results == []
+    assert sorted(t.id for t in prefetch.queued) == ["1", "2", "3"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.prefetch_enabled
+async def test_already_cached_tracks_are_not_re_queued(harness):
+    dispatcher, bot, session, db, prefetch = harness
+    await repo.put_cached(db, "2", "CACHED_2")
+
+    await feed(dispatcher, bot, inline_update("Adele"))
+
+    assert sorted(t.id for t in prefetch.queued) == ["1", "3"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.prefetch_enabled
+async def test_empty_panel_tells_the_user_tracks_are_being_prepared(harness):
+    dispatcher, bot, session, db, prefetch = harness
+
+    await feed(dispatcher, bot, inline_update("Adele"))
+    button = session.method_calls("AnswerInlineQuery")[0].button
+    assert button is not None
+    assert "ready" in button.text.lower() or "preparing" in button.text.lower()
+
+
+@pytest.mark.asyncio
+async def test_without_a_relay_inline_falls_back_to_previews(harness):
+    """Otherwise nothing could ever be cached and the panel would be dead."""
+    dispatcher, bot, session, db, prefetch = harness
+    assert prefetch.enabled is False
+
+    await feed(dispatcher, bot, inline_update("Adele"))
+
+    results = session.method_calls("AnswerInlineQuery")[0].results
+    assert len(results) == 3
+    assert all(r.audio_duration == 30 for r in results)
+    assert prefetch.queued == []
 
 
 @pytest.mark.asyncio
 async def test_empty_inline_query_falls_back_to_charts(harness):
-    dispatcher, bot, session, db = harness
-    update = Update(
-        update_id=11,
-        inline_query=InlineQuery(
-            id="q2",
-            from_user=TgUser(id=USER_ID, is_bot=False, first_name="T", language_code="fa"),
-            query="",
-            offset="",
-            chat_type="sender",
-        ),
-    )
-    await feed(dispatcher, bot, update)
-
-    answer = session.method_calls("AnswerInlineQuery")[0]
-    assert answer.results, "empty query should show charts, not an empty panel"
+    dispatcher, bot, session, db, prefetch = harness
+    await feed(dispatcher, bot, inline_update("", update_id=11, lang="fa"))
+    assert session.method_calls("AnswerInlineQuery")[0].results
 
 
 @pytest.mark.asyncio
-async def test_inline_results_use_the_cache_when_present(harness):
-    dispatcher, bot, session, db = harness
-    await repo.put_cached(db, "1", "CACHED_FILE_ID", title="Song 1", performer="Adele")
-
-    update = Update(
-        update_id=12,
-        inline_query=InlineQuery(
-            id="q3",
-            from_user=TgUser(id=USER_ID, is_bot=False, first_name="T", language_code="en"),
-            query="Adele",
-            offset="",
-            chat_type="sender",
-        ),
-    )
-    await feed(dispatcher, bot, update)
-
-    results = session.method_calls("AnswerInlineQuery")[0].results
-    cached = [r for r in results if getattr(r, "audio_file_id", None)]
-    assert len(cached) == 1 and cached[0].audio_file_id == "CACHED_FILE_ID"
-
-
-@pytest.mark.asyncio
-async def test_cached_track_is_sent_straight_from_the_cache(harness):
-    """The deep-link path must not touch the relay when we already have the file."""
-    dispatcher, bot, session, db = harness
-    await repo.upsert_user(db, USER_ID, "T", None)
-    await repo.put_cached(db, "1", "CACHED_FILE_ID", title="Song 1", performer="Adele")
-
-    await feed(dispatcher, bot, text_update("/start dl_1"))
-
-    audios = session.method_calls("SendAudio")
-    assert len(audios) == 1
-    assert audios[0].audio == "CACHED_FILE_ID"
-
-
-@pytest.mark.asyncio
-async def test_uncached_track_without_relay_sends_the_preview(harness):
-    dispatcher, bot, session, db = harness
-    await repo.set_lang(db, (await repo.upsert_user(db, USER_ID, "T", None)).id, "en")
-
-    await feed(dispatcher, bot, text_update("/start dl_2"))
-
-    audios = session.method_calls("SendAudio")
-    assert len(audios) == 1
-    assert audios[0].audio == "https://cdn.example/2.mp3"
-    assert audios[0].duration == 30, "preview must report 30s, not the full length"
-    assert "not enabled" in audios[0].caption
+async def test_inline_answer_is_personal(harness):
+    """Results depend on this user's language, so they must not be shared."""
+    dispatcher, bot, session, db, prefetch = harness
+    await feed(dispatcher, bot, inline_update("Adele"))
+    assert session.method_calls("AnswerInlineQuery")[0].is_personal is True

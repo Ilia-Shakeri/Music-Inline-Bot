@@ -43,8 +43,9 @@ def test_placeholders_match(key):
 def test_persian_is_actually_persian():
     """Guard against a copy-paste that leaves English text in the fa table."""
     persian = re.compile(r"[؀-ۿ]")
-    # Keys that are legitimately identical in both tables.
-    exempt = {"start.choose_lang", "btn.prev", "btn.next", "track.card"}
+    # Legitimately identical in both tables: the bilingual language prompt, and
+    # strings that are pure markup/placeholders with no words to translate.
+    exempt = {"start.choose_lang", "recognize.result"}
     untranslated = [
         k
         for k, v in FA.items()

@@ -14,7 +14,6 @@ STRINGS: dict[str, str] = {
     "btn.language": "🌐 Language",
     "btn.help": "❓ Help",
     "btn.admin": "🛠 Admin panel",
-    "btn.full_track": "⬇️ Get full track",
     "btn.back": "◀️ Back",
     "btn.cancel": "✖️ Cancel",
     "btn.confirm": "✅ Confirm",
@@ -45,30 +44,12 @@ STRINGS: dict[str, str] = {
         "Commands: /start /help /language"
     ),
     # -- search -------------------------------------------------------------
-    "search.searching": "🔎 Searching for “{query}”…",
-    "search.no_results": (
-        "😔 Nothing found for “{query}”.\n\nCheck the spelling, or try just the artist name."
-    ),
-    "search.results_header": "🎵 Results for “{query}”:",
-    "search.too_short": "Please send at least 2 characters to search.",
-    "search.failed": "⚠️ The music service is not responding. Please try again in a moment.",
     # -- track card ---------------------------------------------------------
-    "track.card": (
-        "🎵 <b>{title}</b>\n"
-        "👤 {artist}\n"
-        "💿 {album}\n"
-        "⏱ {duration}"
-    ),
-    "track.preview_note": "▶️ This is a 30-second preview.",
-    "track.full_note": "✅ Full track.",
     # -- inline -------------------------------------------------------------
     "inline.switch_pm": "⚙️ Settings & full tracks",
     "inline.chart_hint": "🔥 Top charts — or type to search",
-    "inline.preview_caption": "🎧 {title} — {artist}  (30s preview)\nvia @{bot}",
-    "inline.full_caption": "🎧 {title} — {artist}\nvia @{bot}",
     # -- recognise (Shazam) -------------------------------------------------
     "recognize.identifying": "🔎 Identifying the track…",
-    "recognize.found": "✨ I found it!",
     "recognize.not_found": (
         "😔 I couldn't identify that.\n\n"
         "Tips: send 5–15 seconds of the <i>music itself</i>, as clear as possible, "
@@ -78,20 +59,15 @@ STRINGS: dict[str, str] = {
     "recognize.failed": "⚠️ Recognition service failed. Please try again in a moment.",
     "recognize.unsupported": "Please send a voice message, an audio file or a video.",
     # -- full track / relay -------------------------------------------------
-    "download.preparing": "⏳ Fetching the full track… this can take up to a minute.",
-    "download.disabled": (
-        "ℹ️ Full-track downloads are not enabled on this bot.\n"
-        "You can still play the 30-second preview above."
+    "search.use_inline": (
+        "🔎 I deliver music through <b>inline search</b>, not here.\n\n"
+        "Type <code>@{bot} </code> followed by a song name in <i>any</i> chat, "
+        "then tap a result to send the full track.\n\n"
+        "Tap the button below to try it with what you just typed."
     ),
-    "download.timeout": (
-        "⌛️ The full track took too long to arrive. Please try again later — "
-        "the 30-second preview above still works."
-    ),
-    "download.failed": (
-        "😔 I couldn't fetch the full track for this song. "
-        "The preview above still works."
-    ),
-    "download.too_large": "That track is too large for me to send ({mb} MB).",
+    "inline.caption": "🎧 {title} — {artist}\nvia @{bot}",
+    "inline.preparing": "⏳ Getting these tracks ready — search again in a moment",
+    "recognize.result": "🎵 <b>{title}</b>\n👤 {artist}",
     # -- moderation ---------------------------------------------------------
     "ban.blocked": "🚫 You have been blocked from using this bot.",
     "force_join.message": (

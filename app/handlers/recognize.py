@@ -1,9 +1,16 @@
-"""'What song is this?' -- Shazam recognition from a voice note, audio or video."""
+"""'What song is this?' -- Shazam recognition from a voice note, audio or video.
+
+Replies with the title and artist as plain text and nothing else. The bot never
+sends a file in a private chat; music is delivered exclusively through inline
+mode. The recognised name is also queued for prefetching, so by the time the
+user searches for it inline it is usually already cached.
+"""
 
 from __future__ import annotations
 
 import logging
 import uuid
+from html import escape
 from pathlib import Path
 
 from aiogram import Bot, F, Router
@@ -13,11 +20,10 @@ from aiogram.types import Message
 from app.db import repo
 from app.db.engine import Database
 from app.i18n import t
-from app.keyboards.common import track_actions
 from app.services.catalog import find_best_match
 from app.services.deezer import DeezerClient
+from app.services.prefetch import PrefetchService
 from app.services.shazam import ShazamService
-from app.views import track_card
 
 logger = logging.getLogger(__name__)
 
@@ -38,10 +44,14 @@ async def handle_recognize(
     db: Database,
     deezer: DeezerClient,
     shazam: ShazamService,
+    prefetch: PrefetchService,
     work_dir: Path,
     lang: str,
 ) -> None:
-    media = message.voice or message.audio or message.video or message.video_note or message.document
+    media = (
+        message.voice or message.audio or message.video
+        or message.video_note or message.document
+    )
     if media is None:
         await message.answer(t("recognize.unsupported", lang))
         return
@@ -88,20 +98,19 @@ async def handle_recognize(
 
     logger.info("recognised %r by %r via %s", result.title, result.artist, result.source)
 
-    # Map the Shazam hit onto our own catalogue so the user gets the same
-    # preview / full-track buttons as any other result.
+    # Prefer the catalogue's spelling when we can match it -- it is what the
+    # user will get if they search that name inline.
     track = await find_best_match(deezer, result.title, result.artist)
-    if track is None:
-        await status.edit_text(
-            f"{t('recognize.found', lang)}\n\n🎵 <b>{result.title}</b>\n👤 {result.artist}",
-            parse_mode="HTML",
-        )
-        return
+    title = track.title if track else result.title
+    artist = track.artist if track else result.artist
+
+    if track is not None:
+        # Warm the cache for the song they just asked about.
+        await prefetch.enqueue([track])
 
     await status.edit_text(
-        f"{t('recognize.found', lang)}\n\n{track_card(track, lang)}",
+        t("recognize.result", lang, title=escape(title), artist=escape(artist or "—")),
         parse_mode="HTML",
-        reply_markup=track_actions(track.id, lang),
     )
 
 

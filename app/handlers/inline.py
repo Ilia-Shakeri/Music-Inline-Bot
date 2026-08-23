@@ -1,15 +1,21 @@
-"""Inline mode -- searching music from inside any chat.
+"""Inline mode -- the only way this bot delivers music.
 
-Result selection is cache-aware:
+The bot never sends a file in a private chat. Everything is delivered through
+inline results, which means every result must be a full track already sitting in
+Telegram's storage as a `file_id`:
 
-* track already in `track_cache`  -> InlineQueryResultCachedAudio (full length,
-  sent straight from Telegram's own storage, no bandwidth cost, instant)
-* otherwise                       -> InlineQueryResultAudio pointing at Deezer's
-  30-second preview MP3
+    Deezer search  ->  cached?  --yes-->  InlineQueryResultCachedAudio (full track)
+                       └────────no───->  handed to the prefetch queue, not shown
 
-So the bot starts out useful on day one and silently upgrades itself: every
-track anyone pulls in full becomes an instant full-length inline result for
-everybody afterwards.
+Serving only cached tracks is what makes the panel look right: a cached MP3
+carries its own embedded cover art, and Telegram renders that as the result's
+thumbnail. Neither InlineQueryResultAudio nor InlineQueryResultCachedAudio has a
+thumbnail field, so artwork can *only* come from inside the file.
+
+Fallback: if the relay is not configured there is no way to ever cache anything,
+and a strictly cached-only panel would be permanently empty. In that case --
+and only then -- 30-second Deezer previews are served instead, so the bot still
+does something. `__main__` warns loudly about this at start-up.
 """
 
 from __future__ import annotations
@@ -19,8 +25,6 @@ import logging
 from aiogram import Router
 from aiogram.types import (
     ChosenInlineResult,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
     InlineQuery,
     InlineQueryResultAudio,
     InlineQueryResultCachedAudio,
@@ -33,61 +37,59 @@ from app.db.engine import Database
 from app.i18n import t
 from app.services.catalog import search_tracks, top_tracks
 from app.services.deezer import DeezerClient, Track
+from app.services.prefetch import PrefetchService
 from app.views import inline_caption
 
 logger = logging.getLogger(__name__)
 
 router = Router(name="inline")
 
-#: Deezer previews are always 30 seconds. Reporting the *full* track duration
-#: here would make Telegram's player show a 4-minute scrubber over a 30-second
-#: file, which looks broken.
+#: Deezer previews are always 30 seconds. Only used in the no-relay fallback.
 PREVIEW_SECONDS = 30
 
 #: answerInlineQuery hard-caps at 50 results.
 MAX_RESULTS = 50
 
-#: Short, because results depend on the cache, which changes as people use the
-#: bot -- a long cache would keep serving previews for tracks already upgraded.
-CACHE_TIME = 30
+#: Short: the cache changes as the prefetcher works, and a long cache would keep
+#: showing an empty panel for a query whose tracks have since been fetched.
+CACHE_TIME = 5
 
 
-def _deep_link(bot_username: str, track_id: str) -> str:
-    """Deep link that hands the full track to whoever taps it, in their own PM.
-
-    Works for every viewer of the message, not just the sender, and needs no
-    callback plumbing in group chats.
-    """
-    return f"https://t.me/{bot_username}?start=dl_{track_id}"
-
-
-def _build_results(
+def _cached_results(
     tracks: list[Track],
     cached: dict[str, repo.CachedTrack],
     lang: str,
     bot_username: str,
-) -> list[InlineQueryResultAudio | InlineQueryResultCachedAudio]:
-    results: list[InlineQueryResultAudio | InlineQueryResultCachedAudio] = []
-
+) -> list[InlineQueryResultCachedAudio]:
+    """Full tracks, straight from Telegram's storage. Instant, no bandwidth."""
+    results: list[InlineQueryResultCachedAudio] = []
     for track in tracks:
         if len(results) >= MAX_RESULTS:
             break
-
         hit = cached.get(track.id)
-        if hit:
-            results.append(
-                InlineQueryResultCachedAudio(
-                    id=f"c{track.id}"[:64],
-                    audio_file_id=hit.file_id,
-                    caption=inline_caption(track, lang, bot_username, full=True),
-                    parse_mode="HTML",
-                )
-            )
+        if hit is None:
             continue
+        results.append(
+            InlineQueryResultCachedAudio(
+                id=f"c{track.id}"[:64],
+                audio_file_id=hit.file_id,
+                caption=inline_caption(track, lang, bot_username),
+                parse_mode="HTML",
+            )
+        )
+    return results
 
+
+def _preview_results(
+    tracks: list[Track], lang: str, bot_username: str
+) -> list[InlineQueryResultAudio]:
+    """No-relay fallback only. 30-second previews, so the bot is not dead."""
+    results: list[InlineQueryResultAudio] = []
+    for track in tracks:
+        if len(results) >= MAX_RESULTS:
+            break
         if not track.has_preview:
             continue
-
         results.append(
             InlineQueryResultAudio(
                 id=f"p{track.id}"[:64],
@@ -95,24 +97,10 @@ def _build_results(
                 title=track.title[:64],
                 performer=(track.artist or "")[:64],
                 audio_duration=PREVIEW_SECONDS,
-                caption=inline_caption(track, lang, bot_username, full=False),
+                caption=inline_caption(track, lang, bot_username),
                 parse_mode="HTML",
-                # A URL button rather than a callback: the message may land in a
-                # group where the tapper is not the sender, and a deep link
-                # delivers the full track to whoever taps it, in their own PM.
-                reply_markup=InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [
-                            InlineKeyboardButton(
-                                text=t("btn.full_track", lang),
-                                url=_deep_link(bot_username, track.id),
-                            )
-                        ]
-                    ]
-                ),
             )
         )
-
     return results
 
 
@@ -122,6 +110,7 @@ async def handle_inline(
     db: Database,
     config: Config,
     deezer: DeezerClient,
+    prefetch: PrefetchService,
     lang: str,
 ) -> None:
     text = (query.query or "").strip()
@@ -135,18 +124,25 @@ async def handle_inline(
         if text:
             tracks = await search_tracks(deezer, text, limit=limit, index=offset)
         else:
-            # Never show an empty panel: the charts make the bot feel alive and
-            # teach people what inline mode does before they type anything.
+            # Charts, so an empty query still shows something worth tapping.
             tracks = await top_tracks(deezer, limit=limit) if offset == 0 else []
     except Exception:
         logger.exception("inline search failed for %r", text)
         tracks = []
 
-    cached = await repo.get_cached_many(db, [tr.id for tr in tracks])
-    results = _build_results(tracks, cached, lang, bot_username)
+    if prefetch.enabled:
+        cached = await repo.get_cached_many(db, [tr.id for tr in tracks])
+        results: list = _cached_results(tracks, cached, lang, bot_username)
+        # Everything we could not serve becomes work for the prefetcher, so the
+        # same search a few seconds later is answered in full.
+        await prefetch.enqueue([tr for tr in tracks if tr.id not in cached])
+        hint_key = "inline.preparing" if tracks and not results else "inline.switch_pm"
+    else:
+        results = _preview_results(tracks, lang, bot_username)
+        hint_key = "inline.switch_pm"
 
     button = InlineQueryResultsButton(
-        text=t("inline.switch_pm", lang) if text else t("inline.chart_hint", lang),
+        text=t(hint_key, lang) if text else t("inline.chart_hint", lang),
         start_parameter="inline",
     )
 
@@ -158,7 +154,7 @@ async def handle_inline(
         await query.answer(
             results=results,
             cache_time=CACHE_TIME,
-            is_personal=True,  # results depend on this user's language
+            is_personal=True,
             next_offset=next_offset,
             button=button,
         )
@@ -174,8 +170,8 @@ async def handle_inline(
 
 @router.chosen_inline_result()
 async def handle_chosen(chosen: ChosenInlineResult, db: Database) -> None:
-    """Fires when a user actually sends one of our results -- the real signal
-    of what people want, as opposed to what they merely typed."""
+    """Fires when a user actually sends one of our results -- the real signal of
+    what people want, as opposed to what they merely typed."""
     await repo.log_event(
         db,
         chosen.from_user.id if chosen.from_user else None,

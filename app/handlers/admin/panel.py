@@ -15,6 +15,7 @@ from app.db.engine import Database
 from app.filters import IsAdmin
 from app.i18n import t
 from app.keyboards import admin as kb
+from app.services.prefetch import PrefetchService
 from app.services.relay import RelayService
 
 logger = logging.getLogger(__name__)
@@ -42,17 +43,23 @@ async def cb_panel(callback: CallbackQuery, state: FSMContext, lang: str) -> Non
 
 @router.callback_query(F.data == "admin:stats")
 async def cb_stats(
-    callback: CallbackQuery, db: Database, relay: RelayService, lang: str
+    callback: CallbackQuery,
+    db: Database,
+    relay: RelayService,
+    prefetch: PrefetchService,
+    lang: str,
 ) -> None:
     await callback.answer()
     stats = await repo.gather_stats(db)
     if callback.message:
         await callback.message.edit_text(
-            _render(stats, relay, lang), parse_mode="HTML", reply_markup=kb.back(lang)
+            _render(stats, relay, prefetch, lang),
+            parse_mode="HTML",
+            reply_markup=kb.back(lang),
         )
 
 
-def _render(stats: dict, relay: RelayService, lang: str) -> str:
+def _render(stats: dict, relay: RelayService, prefetch: PrefetchService, lang: str) -> str:
     by_kind: dict[str, int] = stats["by_kind"]  # type: ignore[assignment]
     top: list[tuple[str, int]] = stats["top_queries"]  # type: ignore[assignment]
     langs: dict[str, int] = stats["langs"]  # type: ignore[assignment]
@@ -91,4 +98,16 @@ def _render(stats: dict, relay: RelayService, lang: str) -> str:
         if relay.available
         else ("🟡 relay: configured but not connected" if relay.configured else "⚪️ relay: off")
     )
-    return f"{t('admin.stats.title', lang)}\n\n{body}\n\n{relay_line}"
+
+    # The prefetch backlog is the most useful operational number here: a queue
+    # that never drains means inline results are not appearing for users.
+    q = prefetch.stats
+    prefetch_line = (
+        f"📥 prefetch: {q['fetched']} cached · {q['queued']} queued · {q['failed']} failed"
+        if prefetch.enabled
+        else "⚪️ prefetch: off — inline is serving 30s previews"
+    )
+
+    return (
+        f"{t('admin.stats.title', lang)}\n\n{body}\n\n{relay_line}\n{prefetch_line}"
+    )

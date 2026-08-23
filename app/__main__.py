@@ -26,8 +26,10 @@ from app.middlewares.context import ContextMiddleware
 from app.middlewares.force_join import ForceJoinMiddleware
 from app.middlewares.throttle import ThrottleMiddleware
 from app.services.audio import ffmpeg_available
+from app.services.catalog import top_tracks
 from app.services.deezer import DeezerClient
 from app.services.ingest import ChannelIngest
+from app.services.prefetch import PrefetchService
 from app.services.relay import RelayService
 from app.services.shazam import ShazamService
 
@@ -94,11 +96,27 @@ async def run(config: Config) -> None:
     )
     await relay.start()
 
-    if not config.caching_enabled:
-        logger.warning(
-            "CACHE_CHANNEL_ID is not set: full tracks cannot be cached, so inline "
-            "results will always be 30-second previews."
+    prefetch = PrefetchService(db, relay, config.cache_channel_id)
+    await prefetch.start()
+
+    if prefetch.enabled:
+        logger.info(
+            "Inline mode will serve full cached tracks; anything not cached yet "
+            "is fetched in the background."
         )
+    else:
+        # This is the whole delivery mechanism, so be blunt about it: without a
+        # relay and a cache channel nothing can ever be cached, and a strictly
+        # cached-only panel would be permanently empty.
+        logger.warning(
+            "Full-track delivery is NOT active (relay configured: %s, cache "
+            "channel set: %s). Inline results will be 30-second Deezer previews. "
+            "Set RELAY_ENABLED, the TG_* values and CACHE_CHANNEL_ID to serve "
+            "full tracks.",
+            relay.configured,
+            config.caching_enabled,
+        )
+
     if not config.admin_ids:
         logger.warning("ADMIN_IDS is empty: nobody can open the admin panel.")
 
@@ -114,6 +132,7 @@ async def run(config: Config) -> None:
         deezer=deezer,
         shazam=shazam,
         relay=relay,
+        prefetch=prefetch,
         ingest=ingest,
         work_dir=work_dir,
     )
@@ -135,7 +154,7 @@ async def run(config: Config) -> None:
             "@BotFather again -- it looks like 123456789:AA... -- and check that "
             "the bot has not been deleted."
         )
-        await _shutdown(db, deezer, relay, bot)
+        await _shutdown(db, deezer, relay, prefetch, bot)
         raise SystemExit(1) from None
     except TelegramNetworkError as exc:
         logger.error(
@@ -143,11 +162,11 @@ async def run(config: Config) -> None:
             "access, or set TG_PROXY in .env if Telegram is blocked from there.",
             exc,
         )
-        await _shutdown(db, deezer, relay, bot)
+        await _shutdown(db, deezer, relay, prefetch, bot)
         raise SystemExit(1) from None
     except Exception:
         logger.exception("Unexpected error while contacting Telegram")
-        await _shutdown(db, deezer, relay, bot)
+        await _shutdown(db, deezer, relay, prefetch, bot)
         raise SystemExit(1) from None
 
     logger.info("Starting @%s (id=%s)", me.username, me.id)
@@ -161,20 +180,33 @@ async def run(config: Config) -> None:
     allowed.update({"channel_post", "inline_query", "chosen_inline_result"})
     logger.info("Subscribed to updates: %s", ", ".join(sorted(allowed)))
 
+    if prefetch.enabled:
+        # Warm the cache with the charts, so a fresh install shows something in
+        # inline mode before anyone has searched for anything.
+        try:
+            await prefetch.enqueue(await top_tracks(deezer, limit=20))
+        except Exception:
+            logger.debug("chart warm-up failed", exc_info=True)
+
     try:
         # Drop anything queued while we were down; a day-old inline query is
         # worse than useless.
         await bot.delete_webhook(drop_pending_updates=True)
         await dispatcher.start_polling(bot, allowed_updates=sorted(allowed))
     finally:
-        await _shutdown(db, deezer, relay, bot)
+        await _shutdown(db, deezer, relay, prefetch, bot)
 
 
 async def _shutdown(
-    db: Database, deezer: DeezerClient, relay: RelayService, bot: Bot
+    db: Database,
+    deezer: DeezerClient,
+    relay: RelayService,
+    prefetch: PrefetchService,
+    bot: Bot,
 ) -> None:
     logger.info("Shutting down…")
     for label, closer in (
+        ("prefetch", prefetch.stop()),
         ("relay", relay.stop()),
         ("deezer", deezer.close()),
         ("database", db.close()),

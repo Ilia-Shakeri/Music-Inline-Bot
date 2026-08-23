@@ -10,7 +10,6 @@ from app.i18n import LANG_NAMES, t
 
 # Callback data prefixes. Kept short: callback_data is capped at 64 bytes.
 CB_LANG = "lang"
-CB_DOWNLOAD = "dl"
 CB_MENU = "menu"
 CB_HELP = "help"
 CB_JOINED = "joined"
@@ -52,23 +51,6 @@ def language_menu(lang: str | None, with_back: bool = True) -> InlineKeyboardMar
     return kb.as_markup()
 
 
-def track_actions(
-    track_id: str, lang: str, *, cached: bool = False
-) -> InlineKeyboardMarkup:
-    """Buttons under a track card.
-
-    When the track is already cached the full version is a single instant
-    send, so the button is offered either way -- the handler decides whether
-    that means a cache read or a relay job.
-    """
-    kb = InlineKeyboardBuilder()
-    label = t("btn.full_track", lang)
-    if cached:
-        label = f"⚡️ {label}"
-    kb.row(InlineKeyboardButton(text=label, callback_data=f"{CB_DOWNLOAD}:{track_id}"))
-    return kb.as_markup()
-
-
 def force_join(channels: list[ForceChannel], lang: str) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for ch in channels:
@@ -85,21 +67,14 @@ def back_to_menu(lang: str) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def search_results(tracks, lang: str, query: str) -> InlineKeyboardMarkup:
-    """One button per hit in a private-chat search.
+def try_inline(lang: str, query: str = "") -> InlineKeyboardMarkup:
+    """A button that drops the user into inline mode, pre-filled.
 
-    Callback data is `dl:<deezer id>` -- numeric and short, so it stays far
-    inside Telegram's 64-byte limit no matter how long the title is.
+    `switch_inline_query` opens the chat picker with the query already typed, so
+    the user goes from "I typed a song name in the wrong place" to a working
+    inline search in one tap -- without the bot ever sending a file.
     """
     kb = InlineKeyboardBuilder()
-    for i, tr in enumerate(tracks, 1):
-        title = tr.title if len(tr.title) <= 28 else tr.title[:27] + "…"
-        artist = tr.artist if len(tr.artist) <= 20 else tr.artist[:19] + "…"
-        kb.row(
-            InlineKeyboardButton(
-                text=f"{i}. {artist} — {title}", callback_data=f"{CB_DOWNLOAD}:{tr.id}"
-            )
-        )
     kb.row(
         InlineKeyboardButton(
             text=t("btn.inline_search", lang), switch_inline_query=query
