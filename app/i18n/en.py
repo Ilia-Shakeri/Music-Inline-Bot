@@ -67,6 +67,7 @@ STRINGS: dict[str, str] = {
     ),
     "inline.caption": "🎧 {title} — {artist}\nvia @{bot}",
     "inline.preparing": "⏳ Getting these tracks ready — search again in a moment",
+    "inline.not_configured": "⚠️ This bot isn't set up yet — the admin needs to finish configuration",
     "recognize.result": "🎵 <b>{title}</b>\n👤 {artist}",
     # -- moderation ---------------------------------------------------------
     "ban.blocked": "🚫 You have been blocked from using this bot.",

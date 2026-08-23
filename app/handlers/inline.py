@@ -12,10 +12,10 @@ carries its own embedded cover art, and Telegram renders that as the result's
 thumbnail. Neither InlineQueryResultAudio nor InlineQueryResultCachedAudio has a
 thumbnail field, so artwork can *only* come from inside the file.
 
-Fallback: if the relay is not configured there is no way to ever cache anything,
-and a strictly cached-only panel would be permanently empty. In that case --
-and only then -- 30-second Deezer previews are served instead, so the bot still
-does something. `__main__` warns loudly about this at start-up.
+Previews are never served. A 30-second clip is not what anyone wants from a
+music bot, and serving one when the cache is empty makes a misconfigured bot
+look like a working bot with a bad feature. If no provider is configured the
+panel stays empty and the button says so.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from aiogram import Router
 from aiogram.types import (
     ChosenInlineResult,
     InlineQuery,
-    InlineQueryResultAudio,
     InlineQueryResultCachedAudio,
     InlineQueryResultsButton,
 )
@@ -43,9 +42,6 @@ from app.views import inline_caption
 logger = logging.getLogger(__name__)
 
 router = Router(name="inline")
-
-#: Deezer previews are always 30 seconds. Only used in the no-relay fallback.
-PREVIEW_SECONDS = 30
 
 #: answerInlineQuery hard-caps at 50 results.
 MAX_RESULTS = 50
@@ -80,30 +76,6 @@ def _cached_results(
     return results
 
 
-def _preview_results(
-    tracks: list[Track], lang: str, bot_username: str
-) -> list[InlineQueryResultAudio]:
-    """No-relay fallback only. 30-second previews, so the bot is not dead."""
-    results: list[InlineQueryResultAudio] = []
-    for track in tracks:
-        if len(results) >= MAX_RESULTS:
-            break
-        if not track.has_preview:
-            continue
-        results.append(
-            InlineQueryResultAudio(
-                id=f"p{track.id}"[:64],
-                audio_url=track.preview,
-                title=track.title[:64],
-                performer=(track.artist or "")[:64],
-                audio_duration=PREVIEW_SECONDS,
-                caption=inline_caption(track, lang, bot_username),
-                parse_mode="HTML",
-            )
-        )
-    return results
-
-
 @router.inline_query()
 async def handle_inline(
     query: InlineQuery,
@@ -130,16 +102,19 @@ async def handle_inline(
         logger.exception("inline search failed for %r", text)
         tracks = []
 
+    cached = await repo.get_cached_many(db, [tr.id for tr in tracks])
+    results = _cached_results(tracks, cached, lang, bot_username)
+
     if prefetch.enabled:
-        cached = await repo.get_cached_many(db, [tr.id for tr in tracks])
-        results: list = _cached_results(tracks, cached, lang, bot_username)
-        # Everything we could not serve becomes work for the prefetcher, so the
-        # same search a few seconds later is answered in full.
-        await prefetch.enqueue([tr for tr in tracks if tr.id not in cached])
+        # Only the top few: a query returns up to 25 hits and nobody scrolls to
+        # the end, so queueing all of them buries the one they actually want.
+        missing = [tr for tr in tracks if tr.id not in cached]
+        await prefetch.enqueue(missing[: config.prefetch.top_n])
         hint_key = "inline.preparing" if tracks and not results else "inline.switch_pm"
     else:
-        results = _preview_results(tracks, lang, bot_username)
-        hint_key = "inline.switch_pm"
+        # No provider configured: nothing can ever be cached. Say so instead of
+        # quietly serving previews, which looks like the bot working correctly.
+        hint_key = "inline.not_configured"
 
     button = InlineQueryResultsButton(
         text=t(hint_key, lang) if text else t("inline.chart_hint", lang),

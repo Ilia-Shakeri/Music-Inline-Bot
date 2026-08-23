@@ -122,6 +122,10 @@ class YtdlpConfig:
     #: Refuse anything longer than this; a 40-minute "full album" upload is not
     #: the track we asked for and would blow past the Bot API upload limit.
     max_duration: int
+    #: Simultaneous downloads. Downloading is the slow part (20-40s each) and is
+    #: pure network wait, so running a few at once is what makes a search become
+    #: playable in under a minute instead of several.
+    concurrency: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +137,18 @@ class VerifyConfig:
     #: Re-identify the downloaded audio with Shazam and compare title/artist.
     #: Catches covers, remixes and live versions that pass the duration check.
     use_shazam: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PrefetchConfig:
+    """How hard to chase the tracks behind a search."""
+
+    #: Only fetch the top N hits of a search. A query returns up to 25 results
+    #: and nobody scrolls to the bottom; queueing all of them just means the
+    #: track the user actually wants sits behind 24 they do not.
+    top_n: int
+    #: Worker tasks pulling from the queue.
+    workers: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +176,7 @@ class Config:
     shazam: ShazamConfig
     ytdlp: YtdlpConfig
     verify: VerifyConfig
+    prefetch: PrefetchConfig
 
     def is_admin(self, user_id: int | None) -> bool:
         return user_id is not None and user_id in self.admin_ids
@@ -223,9 +240,14 @@ def load_config() -> Config:
             enabled=_bool("YTDLP_ENABLED", True),
             proxy=_str("YTDLP_PROXY"),
             max_duration=max(60, _int("YTDLP_MAX_DURATION", 900)),
+            concurrency=max(1, min(_int("YTDLP_CONCURRENCY", 3), 8)),
         ),
         verify=VerifyConfig(
             duration_tolerance=max(0, _int("VERIFY_DURATION_TOLERANCE", 8)),
             use_shazam=_bool("VERIFY_WITH_SHAZAM", True),
+        ),
+        prefetch=PrefetchConfig(
+            top_n=max(1, min(_int("PREFETCH_TOP_N", 6), 25)),
+            workers=max(1, min(_int("PREFETCH_WORKERS", 3), 10)),
         ),
     )

@@ -103,9 +103,10 @@ def _render(stats: dict, relay: RelayService, prefetch: PrefetchService, lang: s
     # that never drains means inline results are not appearing for users.
     q = prefetch.stats
     prefetch_line = (
-        f"📥 prefetch: {q['fetched']} cached · {q['queued']} queued · {q['failed']} failed"
+        f"📥 prefetch: {q['fetched']} cached · {q['queued']} queued · "
+        f"{q['rejected']} rejected · {q['failed']} failed"
         if prefetch.enabled
-        else "⚪️ prefetch: off — inline is serving 30s previews"
+        else "❌ prefetch: OFF — inline returns nothing. Check the start-up self-test."
     )
 
     return (

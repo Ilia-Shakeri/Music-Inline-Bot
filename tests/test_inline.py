@@ -5,20 +5,17 @@ whether a user gets a real song or nothing:
 
 * a track is shown only if it is already cached as a full file
 * uncached tracks are never shown (they go to the prefetch queue instead)
-* previews appear only in the no-relay fallback, where nothing can ever be cached
+* previews are never served at all -- a 30-second clip is not what anyone wants
+  from a music bot, and serving one when the cache is empty makes a
+  misconfigured bot look like a working one
 """
 
 from __future__ import annotations
 
-from aiogram.types import InlineQueryResultAudio, InlineQueryResultCachedAudio
+from aiogram.types import InlineQueryResultCachedAudio
 
 from app.db.repo import CachedTrack
-from app.handlers.inline import (
-    MAX_RESULTS,
-    PREVIEW_SECONDS,
-    _cached_results,
-    _preview_results,
-)
+from app.handlers.inline import MAX_RESULTS, _cached_results
 from app.services.deezer import Track
 
 
@@ -101,35 +98,3 @@ def test_captions_differ_by_language():
     en = _cached_results([make_track(1)], cached, "en", "mybot")[0].caption
     fa = _cached_results([make_track(1)], cached, "fa", "mybot")[0].caption
     assert en != fa
-
-
-# --- preview fallback: only when no relay is configured ---------------------
-
-
-def test_preview_fallback_reports_thirty_seconds():
-    """Claiming the full duration would draw a 4-minute scrubber over a 30s file."""
-    results = _preview_results([make_track(1)], "en", "mybot")
-    assert len(results) == 1
-    assert isinstance(results[0], InlineQueryResultAudio)
-    assert results[0].audio_duration == PREVIEW_SECONDS
-    assert results[0].audio_url == "https://cdn.example/1.mp3"
-
-
-def test_preview_fallback_skips_tracks_without_a_preview():
-    results = _preview_results([make_track(1, preview=False), make_track(2)], "en", "mybot")
-    assert [r.id for r in results] == ["p2"]
-
-
-def test_preview_fallback_respects_the_cap():
-    tracks = [make_track(i) for i in range(1, 80)]
-    assert len(_preview_results(tracks, "en", "mybot")) == MAX_RESULTS
-
-
-def test_preview_titles_are_truncated_to_telegram_limits():
-    long = Track(
-        id="9", title="T" * 200, artist="A" * 200, album="x",
-        duration=100, preview="https://cdn.example/9.mp3", cover="", link="",
-    )
-    result = _preview_results([long], "en", "mybot")[0]
-    assert len(result.title) <= 64
-    assert len(result.performer) <= 64

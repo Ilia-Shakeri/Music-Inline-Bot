@@ -66,9 +66,11 @@ class YtdlpDownloader:
     def __init__(self, config: YtdlpConfig, work_dir: Path) -> None:
         self._config = config
         self._work_dir = work_dir
-        # yt-dlp downloads are network-bound and slow; one at a time keeps
-        # memory and disk predictable and avoids looking like a scraper.
-        self._lock = asyncio.Lock()
+        # Downloading is slow (20-40s) and almost entirely network wait, so a
+        # few at once is the difference between a search being playable in
+        # under a minute and in several. Bounded, not unlimited: YouTube
+        # throttles a host that opens too many streams at once.
+        self._slots = asyncio.Semaphore(max(1, config.concurrency))
 
     @property
     def enabled(self) -> bool:
@@ -90,7 +92,7 @@ class YtdlpDownloader:
         """Find and download `track` from YouTube. Returns None on any failure."""
         if not self._config.enabled:
             return None
-        async with self._lock:
+        async with self._slots:
             try:
                 return await self._fetch(track)
             except Exception:

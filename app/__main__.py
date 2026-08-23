@@ -25,12 +25,12 @@ from app.handlers import router as root_router
 from app.middlewares.context import ContextMiddleware
 from app.middlewares.force_join import ForceJoinMiddleware
 from app.middlewares.throttle import ThrottleMiddleware
-from app.services.audio import ffmpeg_available
 from app.services.catalog import top_tracks
 from app.services.deezer import DeezerClient
 from app.services.ingest import ChannelIngest
 from app.services.prefetch import PrefetchService
 from app.services.relay import RelayService
+from app.services.selftest import run_self_test
 from app.services.verify import Verifier
 from app.services.ytdlp import YtdlpDownloader
 from app.services.shazam import ShazamService
@@ -70,13 +70,6 @@ async def run(config: Config) -> None:
     work_dir = Path(tempfile.gettempdir()) / "music-inline-bot"
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    if not await ffmpeg_available():
-        # Not fatal: search and inline still work. Recognition will not.
-        logger.warning(
-            "ffmpeg was not found on PATH. Song recognition will fail for voice "
-            "messages. Install ffmpeg, or use the provided Docker image."
-        )
-
     db = Database(config.db_path)
     try:
         await db.connect()
@@ -107,37 +100,9 @@ async def run(config: Config) -> None:
 
     verifier = Verifier(config.verify, shazam, work_dir)
     prefetch = PrefetchService(
-        db, relay, ytdlp, verifier, config.cache_channel_id, work_dir
+        db, relay, ytdlp, verifier, config.cache_channel_id, work_dir,
+        workers=config.prefetch.workers,
     )
-
-    if prefetch.enabled:
-        providers = []
-        if relay.configured:
-            providers.append(f"relay(@{config.relay.bot_username})")
-        if config.ytdlp.enabled:
-            providers.append("yt-dlp")
-        logger.info(
-            "Inline serves full cached tracks. Providers, in order: %s. "
-            "Verification: duration ±%ss%s.",
-            " -> ".join(providers),
-            config.verify.duration_tolerance,
-            " + Shazam" if config.verify.use_shazam else "",
-        )
-    else:
-        # This is the whole delivery mechanism, so be blunt about it: without a
-        # relay and a cache channel nothing can ever be cached, and a strictly
-        # cached-only panel would be permanently empty.
-        logger.warning(
-            "Full-track delivery is NOT active (relay configured: %s, cache "
-            "channel set: %s). Inline results will be 30-second Deezer previews. "
-            "Set RELAY_ENABLED, the TG_* values and CACHE_CHANNEL_ID to serve "
-            "full tracks.",
-            relay.configured,
-            config.caching_enabled,
-        )
-
-    if not config.admin_ids:
-        logger.warning("ADMIN_IDS is empty: nobody can open the admin panel.")
 
     bot = Bot(
         token=config.bot_token,
@@ -193,6 +158,11 @@ async def run(config: Config) -> None:
         raise SystemExit(1) from None
 
     logger.info("Starting @%s (id=%s)", me.username, me.id)
+
+    # Prove the delivery path works rather than assuming it. Every failure here
+    # is silent at runtime -- the bot simply returns nothing.
+    report = await run_self_test(bot, config, relay, ytdlp)
+    report.log()
     if not me.can_read_all_group_messages:
         logger.info("Privacy mode is on (fine: this bot works in private chats and inline).")
 

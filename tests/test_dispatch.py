@@ -38,6 +38,7 @@ from app.handlers import router as root_router
 from app.middlewares.context import ContextMiddleware
 from app.middlewares.force_join import ForceJoinMiddleware
 from app.middlewares.throttle import ThrottleMiddleware
+from app.services import catalog
 from app.services.deezer import Track
 from app.services.ingest import ChannelIngest
 
@@ -97,14 +98,14 @@ class RecordingSession(BaseSession):
 class StubDeezer:
     """Stands in for the Deezer client; no network in tests."""
 
-    def __init__(self) -> None:
+    def __init__(self, count: int = 3) -> None:
         self.tracks = [
             Track(
                 id=str(i), title=f"Song {i}", artist="Adele", album="25",
                 duration=240, preview=f"https://cdn.example/{i}.mp3",
                 cover="", link="",
             )
-            for i in range(1, 4)
+            for i in range(1, count + 1)
         ]
 
     async def search(self, query, limit=25, index=0):
@@ -147,6 +148,11 @@ async def harness(tmp_path, monkeypatch, request):
     for k in ("RELAY_ENABLED", "CACHE_CHANNEL_ID", "TG_PROXY", "DEFAULT_LANG"):
         monkeypatch.delenv(k, raising=False)
 
+    # catalog._cache is a module-level TTL cache (correct in production, five
+    # minutes). Across tests it leaks one test's search results into the next,
+    # so clear it per test.
+    catalog._cache.clear()
+
     config = load_config()
     db = Database(config.db_path)
     await db.connect()
@@ -157,6 +163,10 @@ async def harness(tmp_path, monkeypatch, request):
         enabled=request.node.get_closest_marker("prefetch_enabled") is not None
     )
 
+    # @pytest.mark.deezer_count(N) lets one test exceed PREFETCH_TOP_N.
+    marker = request.node.get_closest_marker("deezer_count")
+    deezer = StubDeezer(count=marker.args[0] if marker else 3)
+
     session = RecordingSession()
     bot = Bot(
         token="123:TEST",
@@ -166,7 +176,7 @@ async def harness(tmp_path, monkeypatch, request):
 
     dispatcher = Dispatcher(
         storage=MemoryStorage(),
-        deezer=StubDeezer(),
+        deezer=deezer,
         shazam=None,
         relay=StubRelay(),
         prefetch=prefetch,
@@ -185,6 +195,7 @@ async def harness(tmp_path, monkeypatch, request):
 
     yield dispatcher, bot, session, db, prefetch
 
+    catalog._cache.clear()
     root_router._parent_router = None
     await db.close()
 
@@ -463,24 +474,45 @@ async def test_empty_panel_tells_the_user_tracks_are_being_prepared(harness):
 
 
 @pytest.mark.asyncio
-async def test_without_a_relay_inline_falls_back_to_previews(harness):
-    """Otherwise nothing could ever be cached and the panel would be dead."""
+async def test_an_unconfigured_bot_says_so_instead_of_serving_previews(harness):
+    """A 30-second clip would make a broken setup look like a working feature."""
     dispatcher, bot, session, db, prefetch = harness
     assert prefetch.enabled is False
 
     await feed(dispatcher, bot, inline_update("Adele"))
 
-    results = session.method_calls("AnswerInlineQuery")[0].results
-    assert len(results) == 3
-    assert all(r.audio_duration == 30 for r in results)
+    answer = session.method_calls("AnswerInlineQuery")[0]
+    assert answer.results == []
+    assert "set up" in answer.button.text.lower()
     assert prefetch.queued == []
 
 
 @pytest.mark.asyncio
-async def test_empty_inline_query_falls_back_to_charts(harness):
+@pytest.mark.prefetch_enabled
+async def test_empty_query_shows_cached_chart_tracks(harness):
     dispatcher, bot, session, db, prefetch = harness
+    await repo.put_cached(db, "1", "CACHED_1", title="Song 1", performer="Adele")
+
     await feed(dispatcher, bot, inline_update("", update_id=11, lang="fa"))
     assert session.method_calls("AnswerInlineQuery")[0].results
+
+
+@pytest.mark.asyncio
+@pytest.mark.prefetch_enabled
+@pytest.mark.deezer_count(20)
+async def test_only_the_top_n_hits_are_queued(harness):
+    """A search returns up to 25 hits and nobody scrolls to the end. Queueing
+    all of them buries the track the user actually wants behind 24 they don't."""
+    dispatcher, bot, session, db, prefetch = harness
+
+    await feed(dispatcher, bot, inline_update("Adele"))
+
+    from app.config import load_config
+
+    top_n = load_config().prefetch.top_n
+    assert len(prefetch.queued) == top_n < 20
+    # And it must be the *top* hits, in order.
+    assert [t.id for t in prefetch.queued] == [str(i) for i in range(1, top_n + 1)]
 
 
 @pytest.mark.asyncio

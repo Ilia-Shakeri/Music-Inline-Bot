@@ -30,6 +30,11 @@ inline query ──► Deezer search ──► cached?  ──yes──► full 
                                                     (not shown this time)
 ```
 
+**Previews are never served.** A 30-second clip is not what anyone wants from a
+music bot, and showing one when the cache is empty makes a misconfigured bot look
+like a working bot with a bad feature. If nothing is configured the panel stays
+empty and the button says so.
+
 A single background worker drains that queue. For each track it tries providers
 in order, and **verifies whatever comes back before caching it**:
 
@@ -75,10 +80,9 @@ carries its own embedded cover art and Telegram renders it as the result's
 thumbnail. Neither `InlineQueryResultAudio` nor `InlineQueryResultCachedAudio`
 has a thumbnail field, so artwork can **only** come from inside the file.
 
-> **This means the relay is required, not optional.** Without it nothing can ever
-> be cached. If the relay or `CACHE_CHANNEL_ID` is missing the bot falls back to
-> 30-second Deezer previews so it is not completely dead, and says so loudly at
-> start-up — but you will not get the experience above until both are set up.
+> **You need `CACHE_CHANNEL_ID` and at least one provider.** yt-dlp is on by
+> default and needs no phone number, so a cache channel alone is enough to get
+> full tracks. The relay is optional on top of that.
 
 ---
 
@@ -129,10 +133,34 @@ The **🛠 Admin panel** button then appears on `/start` for those users only, a
 `/admin` opens it. Every admin action is re-checked server-side, so hiding the
 button is not the security boundary — the ID list is.
 
-### 3. Cache channel (required for full tracks)
+### 3. Cache channel — **REQUIRED**
 
-This is where fetched tracks live; their `file_id`s are what inline serves.
-Skip it and the bot can only serve 30-second previews.
+> **Without this the bot returns nothing at all.** Downloaded tracks are
+> uploaded here so Telegram gives back a permanent `file_id`, and inline results
+> are served from those ids. An empty `CACHE_CHANNEL_ID` means nothing can ever
+> be cached, so the inline panel stays empty.
+
+The bot proves this works at start-up by actually posting and deleting a test
+message, and prints a checklist. **Read the logs after your first run:**
+
+```
+docker compose logs --tail 40
+```
+
+```
+──────────────────────────────────────────────────────────────
+Start-up self-test
+──────────────────────────────────────────────────────────────
+✅ Cache channel              can post to -1001234567890
+✅ Download provider          yt-dlp
+✅ ffmpeg                     available
+✅ Admins                     1 configured
+──────────────────────────────────────────────────────────────
+Ready: inline search will return full tracks.
+──────────────────────────────────────────────────────────────
+```
+
+Anything marked ❌ comes with the exact fix underneath it.
 
 1. Create a **private channel**.
 2. Add your bot as an **administrator** (it needs "Post messages").
@@ -297,6 +325,17 @@ along with every user and cached track.
 
 Do **not** delete the cache channel — the stored `file_id`s point at it.
 
+**Seeding the cache.** A fresh bot is empty, so the first person to search any
+artist gets nothing. As an admin:
+
+```
+/fill Mohsen Yeganeh
+```
+
+queues that artist's catalogue immediately; bare `/fill` warms the global charts.
+Watch progress in **/admin → Statistics**, which shows `cached · queued ·
+rejected · failed`.
+
 ---
 
 ## Troubleshooting
@@ -309,8 +348,8 @@ Do **not** delete the cache channel — the stored `file_id`s point at it.
 | Full tracks never arrive | Bot is not **admin** in the cache channel, so no `channel_post` arrives. Logs show `no waiter; ignored` or a relay timeout |
 | Recognition always fails | ffmpeg missing — the Docker image includes it; a bare-metal run needs it installed |
 | `unable to open database file` | The data directory isn't writable by uid 10001. Use the named volume (default), or `sudo chown -R 10001:10001 data` if you switched to a bind mount |
-| Inline panel is empty | Nothing is cached yet. Check the admin panel's prefetch line: if it says `off`, set up the relay + cache channel; if it shows a queue, wait for it to drain |
-| Inline shows 30-second clips | No provider is active, so previews are the fallback. The start-up log says exactly which piece is missing |
+| Inline panel is empty | Read the start-up self-test in the logs — it names the missing piece. Most often `CACHE_CHANNEL_ID` is unset |
+| Inline empty but self-test is all ✅ | Nothing cached *for that query* yet. Wait ~30s and search again, or `/fill <artist>` to queue it now |
 | Relay always returns nothing | The bot probably needs a command word — set `DEEZER_BOT_INLINE_PREFIX` (e.g. `.trk `) |
 | Tracks fetched but never cached | They're failing verification. The log gives the reason per track (`duration_mismatch`, `wrong_track`); loosen `VERIFY_DURATION_TOLERANCE` or set `VERIFY_WITH_SHAZAM=false` if it is too strict |
 | yt-dlp downloads fail on the server | YouTube blocks datacenter IPs. Set `YTDLP_PROXY`, and rebuild periodically so yt-dlp is current |
@@ -442,9 +481,16 @@ docker compose up -d --build
 > وارد شود. این کار **خلاف قوانین تلگرام است و ممکن است باعث محدود یا مسدود شدن
 > آن اکانت شود.** حتماً از یک **شمارهٔ دوم** استفاده کنید، نه شمارهٔ اصلی خودتان.
 >
-> **بدون این بخش فقط پیش‌نمایش می‌گیرید، نه آهنگ کامل.** با
-> `RELAY_ENABLED=false` ربات کار می‌کند ولی نتایج این‌لاین پیش‌نمایش ۳۰ ثانیه‌ای
-> هستند. برای آهنگ کامل، هم ریلی و هم `CACHE_CHANNEL_ID` لازم است.
+> **این بخش اختیاری است.** yt-dlp به‌صورت پیش‌فرض روشن است و به شماره تلفن
+> نیاز ندارد، پس فقط با `CACHE_CHANNEL_ID` هم آهنگ کامل می‌گیرید. ریلی یک
+> پروایدر اضافه است که وقتی آهنگ را داشته باشد سریع‌تر جواب می‌دهد.
+
+> ⚠️ **مهم:** بدون `CACHE_CHANNEL_ID` ربات **هیچی** برنمی‌گرداند. ربات موقع
+> بالا آمدن خودش این را تست می‌کند و چک‌لیست چاپ می‌کند — بعد از اولین اجرا
+> حتماً `docker compose logs --tail 40` را ببینید.
+
+> **پر کردن اولیهٔ کش:** ربات تازه خالی است. با دستور `/fill محسن یگانه`
+> (به‌عنوان ادمین) کل آثار آن خواننده را همان لحظه در صف بگذارید.
 
 > **چطور کار می‌کند:** این‌لاین باید در چند ثانیه جواب بدهد ولی گرفتن آهنگ کامل
 > ده‌ها ثانیه طول می‌کشد. پس این‌لاین فقط آهنگ‌هایی را نشان می‌دهد که از قبل کش
@@ -507,8 +553,8 @@ docker compose run --rm bot python scripts/gen_session.py
 | آهنگ کامل نمی‌آید | ربات در کانال کش ادمین نیست |
 | تشخیص آهنگ کار نمی‌کند | ffmpeg نصب نیست (در ایمیج داکر هست) |
 | خطای `unable to open database file` | پوشهٔ داده برای کاربر uid 10001 قابل نوشتن نیست — از ولوم پیش‌فرض استفاده کنید |
-| پنل این‌لاین خالی است | هنوز چیزی کش نشده. اگر ریلی فعال نیست آن را تنظیم کنید؛ اگر فعال است چند لحظه صبر کنید تا صف خالی شود |
-| فقط ۳۰ ثانیه پخش می‌شود | ریلی فعال نیست و ربات به پیش‌نمایش برگشته است |
+| پنل این‌لاین خالی است | لاگ راه‌اندازی را بخوانید — خودش می‌گوید کدام قسمت کم است. معمولاً `CACHE_CHANNEL_ID` تنظیم نشده |
+| همه‌چیز ✅ ولی باز خالی است | هنوز برای آن جستجو چیزی کش نشده. ۳۰ ثانیه صبر کنید و دوباره جستجو کنید، یا با `/fill <خواننده>` همان لحظه صف کنید |
 | در پیوی فایل نمی‌فرستد | درست کار می‌کند — تحویل فقط از راه این‌لاین است |
 | دکمهٔ مدیریت نمایش داده نمی‌شود | آیدی شما در `ADMIN_IDS` نیست، یا بعد از ویرایش `.env` ربات ری‌استارت نشده |
 

@@ -14,9 +14,14 @@ That check is the point of the whole design: this cache is permanent, so one
 wrong file becomes every future user's wrong file. A failed verification drops
 the result and moves to the next provider rather than poisoning the cache.
 
-One worker, deliberately: the relay serialises its own jobs anyway, downloads
-are network-bound, and a single queue keeps load on the third-party bot polite
-and predictable.
+Several workers run at once, because downloading is pure network wait and doing
+it one track at a time is what made a search take minutes to become playable.
+
+But everything that *touches the cache channel* is serialised behind one lock.
+That is not tidiness, it is correctness: the relay identifies its result by
+watching for the next audio post in that channel, so a yt-dlp upload landing at
+the same moment would be mistaken for the relay's track. Downloads happen
+outside the lock; channel operations happen inside it, one at a time.
 """
 
 from __future__ import annotations
@@ -64,6 +69,7 @@ class PrefetchService:
         cache_channel_id: int | None,
         work_dir: Path,
         bot: Bot | None = None,
+        workers: int = 1,
     ) -> None:
         self._db = db
         self._relay = relay
@@ -73,7 +79,10 @@ class PrefetchService:
         self._work_dir = work_dir
         self._bot = bot
         self._queue: asyncio.Queue[Track] = asyncio.Queue(maxsize=_MAX_QUEUE)
-        self._worker: asyncio.Task | None = None
+        self._worker_count = max(1, workers)
+        self._workers: list[asyncio.Task] = []
+        #: Guards every interaction with the cache channel -- see module docstring.
+        self._channel_lock = asyncio.Lock()
         #: Track ids queued or in flight, so the same song is not fetched five
         #: times while the user is still typing its name.
         self._pending: set[str] = set()
@@ -101,17 +110,23 @@ class PrefetchService:
         }
 
     async def start(self) -> None:
-        if self._worker is None or self._worker.done():
-            self._worker = asyncio.create_task(self._run(), name="prefetch-worker")
+        if self._workers:
+            return
+        self._workers = [
+            asyncio.create_task(self._run(i), name=f"prefetch-{i}")
+            for i in range(self._worker_count)
+        ]
+        logger.info("prefetch: %d worker(s) started", self._worker_count)
 
     async def stop(self) -> None:
-        if self._worker is not None and not self._worker.done():
-            self._worker.cancel()
+        for task in self._workers:
+            task.cancel()
+        for task in self._workers:
             try:
-                await self._worker
+                await task
             except asyncio.CancelledError:
                 pass
-        self._worker = None
+        self._workers = []
 
     async def enqueue(self, tracks: list[Track]) -> int:
         """Queue whatever is not cached yet. Returns how many were newly queued."""
@@ -144,8 +159,7 @@ class PrefetchService:
 
     # -- worker -------------------------------------------------------------
 
-    async def _run(self) -> None:
-        logger.info("prefetch worker started")
+    async def _run(self, index: int) -> None:
         while True:
             track = await self._queue.get()
             try:
@@ -176,7 +190,10 @@ class PrefetchService:
             return False
 
         logger.info("prefetch: asking the relay for %s", track.label)
-        result = await self._relay.fetch(track.label)
+        # Serialised: the relay attributes its result by watching the cache
+        # channel, so nothing else may post there while it waits.
+        async with self._channel_lock:
+            result = await self._relay.fetch(track.label)
 
         if result.ingested is not None:
             audio = result.ingested
@@ -207,6 +224,8 @@ class PrefetchService:
             return False
 
         logger.info("prefetch: falling back to yt-dlp for %s", track.label)
+        # Deliberately outside the channel lock: this is the slow part and is
+        # pure network wait, so several may run at once.
         result = await self._ytdlp.fetch(track)
         if result is None:
             return False
@@ -251,14 +270,15 @@ class PrefetchService:
 
         duration = await probe_duration(path) or track.duration
         try:
-            sent = await self._bot.send_audio(
-                chat_id=self._cache_channel_id,
-                audio=FSInputFile(path),
-                title=track.title[:64],
-                performer=(track.artist or "")[:64],
-                duration=duration or None,
-                disable_notification=True,
-            )
+            async with self._channel_lock:
+                sent = await self._bot.send_audio(
+                    chat_id=self._cache_channel_id,
+                    audio=FSInputFile(path),
+                    title=track.title[:64],
+                    performer=(track.artist or "")[:64],
+                    duration=duration or None,
+                    disable_notification=True,
+                )
         except Exception:
             logger.exception("prefetch: uploading %s to the cache channel failed", track.label)
             return None

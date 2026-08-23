@@ -71,6 +71,7 @@ STRINGS: dict[str, str] = {
     ),
     "inline.caption": "🎧 {title} — {artist}\nاز @{bot}",
     "inline.preparing": "⏳ در حال آماده‌سازی این آهنگ‌ها — چند لحظه بعد دوباره جستجو کنید",
+    "inline.not_configured": "⚠️ این ربات هنوز تنظیم نشده — مدیر باید تنظیمات را کامل کند",
     "recognize.result": "🎵 <b>{title}</b>\n👤 {artist}",
     # -- moderation ---------------------------------------------------------
     "ban.blocked": "🚫 دسترسی شما به این ربات مسدود شده است.",
